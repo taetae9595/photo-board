@@ -1,8 +1,12 @@
 /* ==========================================================================
    우리 사진 보드 — app.js
-   · 참여자: 링크로 들어와 이름(+한 줄 메모)을 적고 사진을 여러 장 올린다.
-   · 관리자: 비밀번호로 들어가 사진을 골라 A4 1·2·4·6장 모아찍기로 인쇄/삭제한다.
+   · 참여자: 링크로 들어와 보드를 고르고 이름(+한 줄 메모, 유튜브 링크)을 적어 사진을 올린다.
+   · 본인 글: 올릴 때 만든 편집 열쇠(edit_token)를 이 기기에만 저장해, 이 기기에서 올린 글은
+            이름·메모·유튜브 링크·사진을 고치거나 지울 수 있다.
+   · 보드: 탭으로 여러 개의 사진 보드를 나눠 쓴다. 보드 만들기·이름 바꾸기·지우기는 관리자만.
+   · 관리자: 비밀번호로 들어가 사진을 골라(모두 선택 포함) A4 1·2·4·6장 모아찍기로 인쇄/삭재한다.
    · 사진은 올릴 때 브라우저에서 줄여(최대 1400px, JPEG) Supabase 테이블에 담는다.
+   · 유튜브 링크가 있으면 크게 보기에서 영상 화면은 숨기고 소리만 재생한다(YouTube IFrame API).
    · 관리자 비밀번호는 코드에 없다. 서버 RPC 가 기존 가족 비밀번호 해시와 비교한다.
    ========================================================================== */
 (function () {
@@ -13,12 +17,15 @@
     SUPABASE_URL: 'https://tuejokazctxejnpjmwwt.supabase.co',
     SUPABASE_ANON_KEY: 'sb_publishable_bjAGvM3zPJvP1xX1dU2QnA_k5HhXIVy',
     TABLE: 'photo_board_posts',
+    BOARDS_TABLE: 'photo_board_boards',
+    DEFAULT_BOARD: 'default',
     FAMILY_ID: 'family',          // private.family_secrets 의 family_id — 서버가 확인
     PAGE_SIZE: 12,
     MAX_SIDE: 1400,
     JPEG_QUALITY: 0.82,
     MAX_FILE_MB: 25,
-    POLL_MS: 25000
+    POLL_MS: 25000,
+    MAX_TITLE: 30
   };
 
   var KEYS = {
@@ -27,7 +34,9 @@
     showName: 'pb.v1.showname',
     cover: 'pb.v1.cover',
     demoPosts: 'pb.v1.demo.posts',
-    pass: 'pb.v1.pass'            // 이 탭(sessionStorage)에서만 유지
+    demoBoards: 'pb.v1.demo.boards',
+    edits: 'pb.v1.edits',          // { postId: editToken } — 이 기기에서 올린 글
+    pass: 'pb.v1.pass'             // 이 탭(sessionStorage)에서만 유지
   };
 
   var AVATAR_COLORS = [
@@ -35,6 +44,9 @@
     ['#8A5B77', '#6A425A'], ['#7B7A3F', '#5C5B2B'], ['#4F7C7A', '#386160'],
     ['#A0584A', '#7C3F34'], ['#6A5D8C', '#4E4469']
   ];
+
+  var SELECT_FULL = 'id,board_id,author,memo,image_data,youtube_url,created_at';
+  var SELECT_BASIC = 'id,author,memo,image_data,created_at';
 
   /* ------------------------------------------------------------- 작은 도구들 */
   function $(id) { return document.getElementById(id); }
@@ -139,10 +151,47 @@
     toastTimer = setTimeout(function () { t.classList.remove('show'); }, 2800);
   }
 
+  /* ------------------------------------------------- 유튜브 링크 읽기 */
+  /* youtube.com/watch?v=ID, youtu.be/ID, shorts/ID, live/ID, embed/ID,
+     music.youtube.com/watch?v=ID, m.youtube.com/... , ID 11자리까지 모두 받는다. */
+  function parseYouTube(input) {
+    var raw = String(input == null ? '' : input).trim();
+    if (!raw) return null;
+    var id = '';
+    if (/^[A-Za-z0-9_-]{11}$/.test(raw)) {
+      id = raw;
+    } else {
+      var m = raw.match(/(?:youtube\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|embed\/|live\/|v\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
+      if (m) id = m[1];
+    }
+    if (!id) return null;
+    return { id: id, url: 'https://www.youtube.com/watch?v=' + id };
+  }
+
+  function updateVideoHint(inputId, hintId, emptyText) {
+    var input = $(inputId), hint = $(hintId);
+    if (!input || !hint) return;
+    var raw = (input.value || '').trim();
+    hint.classList.remove('ok', 'bad');
+    if (!raw) { hint.textContent = emptyText; return; }
+    var v = parseYouTube(raw);
+    if (v) {
+      hint.textContent = '🎵 이 링크로 재생합니다 · ' + v.id;
+      hint.classList.add('ok');
+    } else {
+      hint.textContent = '유튜브 주소를 확인해 주세요. (youtu.be/… , youtube.com/watch?v=… , shorts/… , music.youtube.com/…)';
+      hint.classList.add('bad');
+    }
+  }
+
   /* ------------------------------------------------------------------ 상태 */
   var state = {
     posts: [],
-    mode: 'server',         // 'server' | 'demo'
+    boards: [],
+    boardId: CONFIG.DEFAULT_BOARD,
+    features: { boards: false, youtube: false, edit: false },
+    schemaFull: null,        // null = 아직 모름, true/false = 새 컬럼 사용 가능 여부
+    mode: 'server',          // 'server' | 'demo'
     loaded: false,
     admin: false,
     pass: '',
@@ -155,6 +204,37 @@
     uploading: false,
     polling: null
   };
+
+  /* ------------------------------------------------- 내 글 열쇠(edit_token) */
+  function editTokens() { return readJSON(KEYS.edits, {}) || {}; }
+
+  function saveEditToken(postId, token) {
+    if (!postId || !token) return;
+    var map = editTokens();
+    map[postId] = token;
+    var keys = Object.keys(map);
+    if (keys.length > 300) {           // 오래된 것부터 정리
+      keys.slice(0, keys.length - 300).forEach(function (k) { delete map[k]; });
+    }
+    writeJSON(KEYS.edits, map);
+  }
+
+  function dropEditToken(postId) {
+    var map = editTokens();
+    if (!map[postId]) return;
+    delete map[postId];
+    writeJSON(KEYS.edits, map);
+  }
+
+  function ownToken(postOrId) {
+    var id = typeof postOrId === 'string' ? postOrId : (postOrId && postOrId.id);
+    if (!id) return '';
+    return editTokens()[id] || '';
+  }
+
+  function isMine(post) { return !!ownToken(post); }
+  function canEdit() { return state.mode === 'demo' || state.features.edit; }
+  function canUseYouTube() { return state.mode === 'demo' || state.features.youtube; }
 
   /* --------------------------------------------------------------- Supabase */
   function apiHeaders(extra) {
@@ -175,46 +255,87 @@
     return e;
   }
 
+  function looksLikeMissingColumn(text) {
+    return /42703|column .{0,80}does not exist/i.test(String(text || ''));
+  }
+
+  function markLegacySchema() {
+    if (state.mode === 'demo') return;
+    state.schemaFull = false;
+    state.features = { boards: false, youtube: false, edit: false };
+  }
+
+  function fetchPostList(cols, withBoard, limit, offset) {
+    var q = CONFIG.TABLE + '?select=' + cols;
+    if (withBoard) q += '&board_id=eq.' + encodeURIComponent(state.boardId);
+    q += '&order=created_at.desc&limit=' + limit + '&offset=' + (offset || 0);
+    return fetch(rest(q), { headers: apiHeaders() });
+  }
+
   function listPosts(limit, offset) {
-    var q = CONFIG.TABLE + '?select=id,author,memo,image_data,created_at' +
-      '&order=created_at.desc&limit=' + limit + '&offset=' + (offset || 0);
-    return fetch(rest(q), { headers: apiHeaders() }).then(function (res) {
-      if (!res.ok) {
+    function attempt(full) {
+      return fetchPostList(full ? SELECT_FULL : SELECT_BASIC, full, limit, offset).then(function (res) {
+        if (res.ok) {
+          return res.json().then(function (rows) {
+            if (!full) markLegacySchema();
+            return rows;
+          });
+        }
         return res.text().then(function (t) {
+          if (full && looksLikeMissingColumn(t)) {
+            state.schemaFull = false;
+            markLegacySchema();
+            return attempt(false);
+          }
           throw PostError('목록을 불러오지 못했습니다. (' + res.status + ') ' + t.slice(0, 160),
             (res.status === 404 || res.status === 400 || res.status === 401 || res.status === 403) ? 'setup' : 'network');
         });
-      }
-      return res.json();
-    }, function () {
-      throw PostError('서버에 연결하지 못했습니다.', 'offline');
-    });
+      }, function () {
+        throw PostError('서버에 연결하지 못했습니다.', 'offline');
+      });
+    }
+    return attempt(state.schemaFull !== false);
   }
 
   function insertPost(row) {
-    return fetch(rest(CONFIG.TABLE), {
-      method: 'POST',
-      headers: apiHeaders({ 'Prefer': 'return=minimal' }),
-      body: JSON.stringify(row)
-    }).then(function (res) {
-      if (!res.ok) {
+    function attempt(full) {
+      var body = full ? row : { author: row.author, memo: row.memo, image_data: row.image_data };
+      return fetch(rest(CONFIG.TABLE + '?select=id'), {
+        method: 'POST',
+        headers: apiHeaders({ 'Prefer': 'return=representation' }),
+        body: JSON.stringify(body)
+      }).then(function (res) {
+        if (res.ok) {
+          return res.text().then(function (t) {
+            var rows = null;
+            try { rows = t ? JSON.parse(t) : null; } catch (e) { rows = null; }
+            var r = Array.isArray(rows) ? rows[0] : rows;
+            return { id: (r && r.id) || '', pruned: !full };
+          });
+        }
         return res.text().then(function (t) {
+          if (full && looksLikeMissingColumn(t)) {
+            state.schemaFull = false;
+            markLegacySchema();
+            return attempt(false);
+          }
           throw PostError('사진을 올리지 못했습니다. (' + res.status + ') ' + t.slice(0, 160), 'insert');
         });
-      }
-      return true;
-    }, function () { throw PostError('서버에 연결하지 못했습니다.', 'offline'); });
+      }, function () { throw PostError('서버에 연결하지 못했습니다.', 'offline'); });
+    }
+    return attempt(state.schemaFull !== false);
   }
 
   function rpc(name, body) {
     return fetch(rest('rpc/' + name), {
       method: 'POST',
       headers: apiHeaders({ 'Prefer': 'return=representation' }),
-      body: JSON.stringify(body)
+      body: JSON.stringify(body || {})
     }).then(function (res) {
       if (!res.ok) {
         return res.text().then(function (t) {
           var e = PostError('요청을 처리하지 못했습니다. (' + res.status + ')', 'rpc');
+          e.status = res.status;
           e.detail = t.slice(0, 300);
           throw e;
         });
@@ -227,7 +348,9 @@
   }
 
   function countPosts() {
-    return fetch(rest(CONFIG.TABLE + '?select=id&limit=1'), {
+    var q = CONFIG.TABLE + '?select=id' +
+      (state.schemaFull ? '&board_id=eq.' + encodeURIComponent(state.boardId) : '') + '&limit=1';
+    return fetch(rest(q), {
       method: 'HEAD',
       headers: apiHeaders({ 'Prefer': 'count=exact' })
     }).then(function (res) {
@@ -237,12 +360,143 @@
     }).catch(function () { return null; });
   }
 
+  /* ------------------------------------------------------------- 보드(탭) */
+  function boardById(id) {
+    for (var i = 0; i < state.boards.length; i++) if (state.boards[i].id === id) return state.boards[i];
+    return null;
+  }
+
+  function boardTitle(id) {
+    var b = boardById(id);
+    return b ? b.title : '우리 사진 보드';
+  }
+
+  function isDefaultBoard(id) { return (id || state.boardId) === CONFIG.DEFAULT_BOARD; }
+
+  function demoBoards() {
+    var list = readJSON(KEYS.demoBoards, null);
+    if (!Array.isArray(list)) list = [];
+    list = list.filter(function (b) { return b && b.id && b.title; });
+    if (!list.some(function (b) { return b.id === CONFIG.DEFAULT_BOARD; })) {
+      list.unshift({ id: CONFIG.DEFAULT_BOARD, title: '우리 사진 보드', sort_order: 0 });
+    }
+    writeJSON(KEYS.demoBoards, list);
+    return list.slice().sort(function (a, b) { return (a.sort_order || 0) - (b.sort_order || 0); });
+  }
+
+  function loadBoards() {
+    if (state.mode === 'demo' || !state.features.boards) {
+      state.boards = state.mode === 'demo'
+        ? demoBoards()
+        : [{ id: CONFIG.DEFAULT_BOARD, title: '우리 사진 보드', sort_order: 0 }];
+      return Promise.resolve(state.boards);
+    }
+    var q = CONFIG.BOARDS_TABLE + '?select=id,title,sort_order&order=sort_order.asc,created_at.asc';
+    return fetch(rest(q), { headers: apiHeaders() }).then(function (res) {
+      if (!res.ok) throw PostError('보드 목록을 불러오지 못했습니다. (' + res.status + ')', 'boards');
+      return res.json();
+    }).then(function (rows) {
+      var list = Array.isArray(rows) ? rows : [];
+      if (!list.some(function (b) { return b.id === CONFIG.DEFAULT_BOARD; })) {
+        list.unshift({ id: CONFIG.DEFAULT_BOARD, title: '우리 사진 보드', sort_order: -1 });
+      }
+      state.boards = list;
+      return list;
+    }).catch(function (err) {
+      state.boards = [{ id: CONFIG.DEFAULT_BOARD, title: '우리 사진 보드', sort_order: 0 }];
+      if (err.kind === 'offline') enterDemo();
+      return state.boards;
+    });
+  }
+
+  /* 상단 큰 제목·브라우저 탭 제목을 지금 보고 있는 보드 이름으로 바꾼다. */
+  function applyBoardChrome() {
+    var title = boardTitle(state.boardId);
+    var isDefault = state.boardId === CONFIG.DEFAULT_BOARD;
+    var h1 = $('pageTitle');
+    if (h1) h1.textContent = title;
+    document.title = isDefault ? '우리 사진 보드' : title + ' · 우리 사진 보드';
+    var sub = $('subtitle');
+    if (sub) {
+      sub.textContent = isDefault
+        ? '링크만 있으면 누구나 사진을 올릴 수 있어요'
+        : '‘' + title + '’ 보드에 사진을 모음니다';
+    }
+  }
+
+  function renderBoards() {
+    var bar = $('boardBar');
+    var tabs = $('boardTabs');
+    if (!bar || !tabs) return;
+
+    var show = (state.mode === 'demo' || state.features.boards) && (state.boards.length > 1 || state.admin);
+    bar.hidden = !show;
+    var tools = $('boardTools');
+    if (tools) tools.hidden = !(state.admin && (state.mode === 'demo' || state.features.boards));
+
+    var delBtn = $('btnDeleteBoard');
+    if (delBtn) {
+      var def = isDefaultBoard();
+      delBtn.disabled = def;
+      delBtn.title = def ? '기본 보드는 지울 수 없어요' : '이 보드 지우기';
+    }
+
+    tabs.innerHTML = state.boards.map(function (b) {
+      var active = b.id === state.boardId;
+      return '<button class="board-tab' + (active ? ' active' : '') + '" type="button" role="tab"' +
+        ' aria-selected="' + (active ? 'true' : 'false') + '" data-board="' + esc(b.id) + '">' +
+        '<span>' + esc(b.title) + '</span></button>';
+    }).join('');
+
+    var activeTab = tabs.querySelector('.board-tab.active');
+    if (activeTab && show && activeTab.scrollIntoView) {
+      try { activeTab.scrollIntoView({ block: 'nearest', inline: 'center' }); } catch (e) {}
+    }
+    applyBoardChrome();
+  }
+
+  function boardFromUrl() {
+    try { return new URL(location.href).searchParams.get('board') || ''; } catch (e) { return ''; }
+  }
+
+  function syncUrl() {
+    try {
+      var url = new URL(location.href);
+      if (state.boardId === CONFIG.DEFAULT_BOARD) url.searchParams.delete('board');
+      else url.searchParams.set('board', state.boardId);
+      history.replaceState(null, '', url.pathname + (url.search || '') + (url.hash || ''));
+    } catch (e) {}
+  }
+
+  function switchBoard(id) {
+    if (!id || id === state.boardId) return Promise.resolve();
+    if (!boardById(id)) return Promise.resolve();
+    stopMusic();
+    clearSelection();
+    state.boardId = id;
+    state.posts = [];
+    state.loaded = false;
+    state.lightboxIndex = -1;
+    renderBoards();
+    render();
+    syncUrl();
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
+    return loadFirst();
+  }
+
   /* ------------------------------------------------------------- 데모 모드 */
-  function demoLoad() { return readJSON(KEYS.demoPosts, []); }
+  function demoLoad() {
+    var list = readJSON(KEYS.demoPosts, []);
+    if (!Array.isArray(list)) list = [];
+    list.forEach(function (p) { if (!p.board_id) p.board_id = CONFIG.DEFAULT_BOARD; });
+    return list;
+  }
   function demoSave(list) { writeJSON(KEYS.demoPosts, list); }
 
   function enterDemo(reason) {
     state.mode = 'demo';
+    state.schemaFull = false;
+    state.features = { boards: true, youtube: true, edit: true };
     var banner = $('serverBanner');
     banner.hidden = false;
     $('bannerTitle').textContent = '체험 모드로 보는 중';
@@ -250,6 +504,9 @@
       '사진 저장 서버에 연결하지 못해 이 브라우저에만 사진이 남습니다. 서버(Supabase)에 사진 표를 만들면 실제 공유됩니다.' +
       (reason ? ' — ' + reason : '');
     $('btnSeed').hidden = false;
+    state.boards = demoBoards();
+    if (!boardById(state.boardId)) state.boardId = CONFIG.DEFAULT_BOARD;
+    renderBoards();
   }
 
   function exitDemo() {
@@ -320,26 +577,39 @@
     var name = (post.author || '').trim() || '익명';
     var av = avatarFor(name);
     var memo = (post.memo || '').trim();
+    var mine = isMine(post);
+    var video = parseYouTube(post.youtube_url);
+    var showTools = state.admin || mine;
+
     return '' +
-      '<article class="card' + (state.selected.has(post.id) ? ' selected' : '') + '" data-id="' + esc(post.id) + '" data-index="' + index + '">' +
+      '<article class="card' + (state.selected.has(post.id) ? ' selected' : '') + (mine ? ' mine' : '') +
+        '" data-id="' + esc(post.id) + '" data-index="' + index + '">' +
         '<div class="photo">' +
           '<img src="' + esc(post.image_data) + '" alt="' + esc(name) + ' 님이 올린 사진" loading="lazy" data-loading="1" />' +
+          (video ? '<span class="music-badge" title="배경 음악이 있는 사진" aria-label="배경 음악이 있는 사진">🎵</span>' : '') +
         '</div>' +
         '<div class="check" aria-hidden="true">' +
           '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>' +
         '</div>' +
+        (showTools ?
         '<div class="card-tools">' +
           '<button class="tool-btn view" type="button" data-act="view" title="크게 보기" aria-label="크게 보기">' +
             '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>' +
           '</button>' +
+          (mine && canEdit() ?
+          '<button class="tool-btn edit" type="button" data-act="edit" title="내 글 수정" aria-label="내 글 수정">' +
+            '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L20 8l-4-4L4 16z"/></svg>' +
+          '</button>' : '') +
+          (mine || state.admin ?
           '<button class="tool-btn del" type="button" data-act="delete" title="이 사진 삭제" aria-label="이 사진 삭제">' +
             '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>' +
-          '</button>' +
-        '</div>' +
+          '</button>' : '') +
+        '</div>' : '') +
         '<div class="body">' +
           '<div class="author-row">' +
             '<span class="avatar" style="background:' + av.bg + '">' + esc(av.initial) + '</span>' +
             '<span class="author">' + esc(name) + '</span>' +
+            (mine ? '<span class="mine-chip">내 글</span>' : '') +
             '<span class="date">' + esc(fmtDate(post.created_at)) + '</span>' +
           '</div>' +
           (memo ? '<p class="memo">' + esc(memo) + '</p>' : '') +
@@ -357,6 +627,7 @@
       function done() { img.removeAttribute('data-loading'); scheduleMasonry(); }
       if (img.complete) done(); else { img.addEventListener('load', done); img.addEventListener('error', done); }
     });
+    updateAdminBar();
     renderSelBar();
   }
 
@@ -409,12 +680,36 @@
     $('selCount').textContent = n;
   }
 
+  /* 관리자용 줄: ‘모두 선택 / 모두 해제’ */
+  function updateAdminBar() {
+    var bar = $('adminBar');
+    if (!bar) return;
+    bar.hidden = !state.admin;
+    if (!state.admin) return;
+    var total = state.posts.length;
+    var sel = state.selected.size;
+    var all = total > 0 && sel >= total;
+    var btn = $('btnSelectAll');
+    if (btn) {
+      btn.textContent = all ? '모두 해제' : '모두 선택' + (total ? ' (' + total + '장)' : '');
+      btn.disabled = total === 0;
+      btn.setAttribute('aria-pressed', all ? 'true' : 'false');
+    }
+    var text = $('adminBarText');
+    if (text) {
+      text.textContent = sel > 0
+        ? sel + '장 선택됨'
+        : (total ? '사진을 눌러 고르거나 모두 선택하세요' : '올라온 사진이 없습니다');
+    }
+  }
+
   function setAdmin(on) {
     state.admin = on;
     document.body.classList.toggle('admin', on);
     $('adminBadge').hidden = !on;
     $('btnAdminLabel').textContent = on ? '나가기' : '관리자';
     if (!on) { state.selected.clear(); state.pass = ''; ssDel(KEYS.pass); }
+    renderBoards();
     render();
   }
 
@@ -422,8 +717,10 @@
   function loadFirst() {
     var limit = Math.max(CONFIG.PAGE_SIZE, Math.min(state.posts.length, 60));
     if (state.mode === 'demo') {
-      state.posts = demoLoad();
+      var all = demoLoad();
+      state.posts = all.filter(function (p) { return (p.board_id || CONFIG.DEFAULT_BOARD) === state.boardId; });
       state.loaded = true;
+      pruneSelection();
       render();
       return Promise.resolve();
     }
@@ -431,11 +728,13 @@
       exitDemo();
       state.posts = (rows || []).map(normalizePost);
       state.loaded = true;
+      pruneSelection();
       render();
     }).catch(function (err) {
       if (err.kind === 'offline' || err.kind === 'setup' || err.kind === 'network') {
         enterDemo(err.kind === 'setup' ? '사진 표가 아직 없습니다' : null);
-        state.posts = demoLoad();
+        var demoAll = demoLoad();
+        state.posts = demoAll.filter(function (p) { return (p.board_id || CONFIG.DEFAULT_BOARD) === state.boardId; });
         state.loaded = true;
         render();
       } else {
@@ -444,11 +743,20 @@
     });
   }
 
+  function pruneSelection() {
+    if (!state.selected.size) return;
+    var alive = {};
+    state.posts.forEach(function (p) { alive[p.id] = true; });
+    Array.from(state.selected).forEach(function (id) { if (!alive[id]) state.selected.delete(id); });
+  }
+
   function normalizePost(r) {
     return {
       id: r.id,
+      board_id: r.board_id || CONFIG.DEFAULT_BOARD,
       author: r.author || '',
       memo: r.memo || '',
+      youtube_url: r.youtube_url || '',
       image_data: r.image_data || '',
       created_at: r.created_at || new Date().toISOString()
     };
@@ -482,12 +790,29 @@
     else state.selected.add(id);
     var card = document.querySelector('.card[data-id="' + id + '"]');
     if (card) card.classList.toggle('selected', state.selected.has(id));
+    updateAdminBar();
     renderSelBar();
+  }
+
+  function toggleSelectAll() {
+    if (!state.admin) return;
+    var total = state.posts.length;
+    if (!total) { toast('선택할 사진이 없습니다.'); return; }
+    var all = state.selected.size >= total;
+    if (all) state.selected.clear();
+    else state.posts.forEach(function (p) { state.selected.add(p.id); });
+    document.querySelectorAll('.card').forEach(function (c) {
+      c.classList.toggle('selected', state.selected.has(c.dataset.id));
+    });
+    updateAdminBar();
+    renderSelBar();
+    if (!all) toast(total + '장을 모두 골랐습니다.');
   }
 
   function clearSelection() {
     state.selected.clear();
     document.querySelectorAll('.card.selected').forEach(function (c) { c.classList.remove('selected'); });
+    updateAdminBar();
     renderSelBar();
   }
 
@@ -496,18 +821,58 @@
   }
 
   /* -------------------------------------------------------------------- 삭제 */
+  /* 확인은 브라우저 confirm() 대신 인앱 시트로 받는다.
+     (인앱 브라우저·일부 모바일 웹뷰는 confirm() 을 막아 false 만 돌려주기 때문에
+      확인창이 뜨지도 않고 삭제가 실행되지 않는 문제가 있었다.) */
   function deleteOne(id) {
+    if (!ensurePass()) return;
     var post = postById(id);
-    var label = post && post.author ? '‘' + post.author + '’ 님의 사진' : '이 사진';
-    if (!window.confirm(label + '을(를) 삭제할까요? 되돌릴 수 없습니다.')) return;
-    performDelete([id]);
+    var label = post && post.author ? '‘' + post.author + '’ 님이 올린 사진' : '이 사진';
+    askConfirm({
+      title: '사진을 지울까요?',
+      text: label + '을(를) 지웁니다. 되돌릴 수 없어요.',
+      ok: '삭제'
+    }).then(function (ok) { if (ok) performDelete([id]); });
   }
 
   function deleteSelected() {
     var ids = Array.from(state.selected);
     if (!ids.length) return;
-    if (!window.confirm('고른 사진 ' + ids.length + '장을 삭제할까요? 되돌릴 수 없습니다.')) return;
-    performDelete(ids);
+    if (!ensurePass()) return;
+    askConfirm({
+      title: '고른 사진을 지울까요?',
+      text: '고른 ' + ids.length + '장을 한꺼번에 지웁니다. 되돌릴 수 없어요.',
+      ok: ids.length + '장 삭제'
+    }).then(function (ok) { if (ok) performDelete(ids); });
+  }
+
+  /* 관리자 모드인데 비밀번호가 비어 있으면(새로고침·저장 실패 등) 다시 받는다. */
+  function ensurePass() {
+    if (state.mode === 'demo') return true;
+    if (state.pass) return true;
+    toast('관리자 비밀번호를 다시 넣어 주세요.');
+    openAdminSheet();
+    return false;
+  }
+
+  function scalarBool(res) {
+    var v = Array.isArray(res) ? res[0] : res;
+    return v === true || v === 'true';
+  }
+
+  function scalarNum(res) {
+    var v = Array.isArray(res) ? res[0] : res;
+    if (typeof v === 'number') return v;
+    if (typeof v === 'string' && v !== '') return parseInt(v, 10) || 0;
+    if (v === true) return 1;
+    return 0;
+  }
+
+  function deleteFailMessage(err) {
+    if (!err) return '삭제하지 못했습니다.';
+    if (err.status === 404) return '서버에 삭제 기능이 없습니다. supabase-setup.sql 을 한 번 실행해 주세요.';
+    if (err.kind === 'offline') return '서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.';
+    return (err.message || '삭제하지 못했습니다.') + (err.detail ? ' — ' + err.detail.slice(0, 120) : '');
   }
 
   function performDelete(ids) {
@@ -518,12 +883,12 @@
       if (btn) btn.disabled = false;
       if (okCount > 0) {
         state.posts = state.posts.filter(function (p) { return ids.indexOf(p.id) === -1; });
-        ids.forEach(function (id) { state.selected.delete(id); });
+        ids.forEach(function (id) { state.selected.delete(id); dropEditToken(id); });
         render();
         toast(okCount + '장을 삭제했습니다.');
       }
       if (okCount < ids.length) {
-        toast((ids.length - okCount) + '장은 삭제하지 못했습니다. 비밀번호를 확인해 주세요.');
+        toast((ids.length - okCount) + '장은 삭제하지 못했습니다. 관리자 비밀번호를 확인해 주세요.');
       }
     }
 
@@ -536,20 +901,74 @@
 
     if (ids.length === 1) {
       rpc('photo_board_delete_post', { pass: state.pass, post_id: ids[0] })
-        .then(function (res) { done(res === true ? 1 : 0); })
-        .catch(function (err) { if (btn) btn.disabled = false; toast(err.message); });
+        .then(function (res) {
+          if (scalarBool(res)) { done(1); return; }
+          if (btn) btn.disabled = false;
+          toast('삭제하지 못했습니다. 관리자 비밀번호가 맞는지 확인해 주세요.');
+          reloginHint();
+        })
+        .catch(function (err) {
+          if (btn) btn.disabled = false;
+          toast(deleteFailMessage(err));
+        });
       return;
     }
 
     rpc('photo_board_delete_posts', { pass: state.pass, post_ids: ids })
       .then(function (res) {
-        var n = typeof res === 'number' ? res : Array.isArray(res) ? res.length : res === true ? ids.length : 0;
+        var n = scalarNum(res);
         done(n);
+        if (n === 0) reloginHint();
       })
       .catch(function (err) {
         if (btn) btn.disabled = false;
-        toast(err.message);
+        toast(deleteFailMessage(err));
       });
+  }
+
+  /* 비밀번호가 거부됐을 때: 관리자 모드를 한 번 정리하고 다시 넣게 한다. */
+  function reloginHint() {
+    state.pass = '';
+    ssDel(KEYS.pass);
+  }
+
+  /* 내가 올린 글 지우기 (편집 열쇠로) */
+  function deleteOwn(id, fromSheet) {
+    var post = postById(id);
+    var label = post && post.author ? '‘' + post.author + '’ 님으로 올린 내 글' : '내가 올린 사진';
+    askConfirm({
+      title: '내 글을 지울까요?',
+      text: label + '을(를) 지웁니다. 되돌릴 수 없어요.',
+      ok: '삭제'
+    }).then(function (ok) { if (ok) runDeleteOwn(id, fromSheet); });
+  }
+
+  function runDeleteOwn(id, fromSheet) {
+    var token = ownToken(id);
+    if (!token) { toast('이 기기에서 올린 글만 지울 수 있어요.'); return; }
+
+    function done() {
+      dropEditToken(id);
+      state.posts = state.posts.filter(function (p) { return p.id !== id; });
+      state.selected.delete(id);
+      if (fromSheet) closeOverlay('editSheet');
+      if (!$('lightbox').hidden) closeOverlay('lightbox');
+      render();
+      toast('삭제했습니다.');
+    }
+
+    if (state.mode === 'demo') {
+      demoSave(demoLoad().filter(function (p) { return p.id !== id; }));
+      done();
+      return;
+    }
+
+    rpc('photo_board_delete_own_post', { p_post_id: id, p_edit_token: token })
+      .then(function (res) {
+        if (scalarBool(res)) done();
+        else toast('삭제하지 못했습니다. 이 기기에서 올린 글인지 확인해 주세요.');
+      })
+      .catch(function (err) { toast(deleteFailMessage(err)); });
   }
 
   /* -------------------------------------------------------------------- 올리기 */
@@ -600,6 +1019,15 @@
     if (state.uploading) return;
     $('authorInput').value = lsGet(KEYS.author) || '';
     $('memoInput').value = '';
+    $('videoInput').value = '';
+    updateVideoHint('videoInput', 'videoHint', '유튜브 주소를 넣으면 크게 보기에서 영상 화면 없이 노래만 나옵니다.');
+    var note = $('uploadBoardNote');
+    if (note) note.innerHTML = '<strong>' + esc(boardTitle(state.boardId)) + '</strong>에 올립니다';
+    var videoField = $('videoField');
+    var setupNote = $('uploadSetupNote');
+    var ytOn = canUseYouTube();
+    if (videoField) videoField.hidden = !ytOn;
+    if (setupNote) setupNote.hidden = ytOn;
     state.picked = [];
     renderPicked();
     updateUploadBtn();
@@ -611,8 +1039,11 @@
     if (state.uploading) return;
     var author = $('authorInput').value.trim();
     var memo = $('memoInput').value.trim();
+    var videoRaw = ($('videoInput').value || '').trim();
+    var video = parseYouTube(videoRaw);
     if (!author) { toast('작성자 이름을 적어 주세요.'); $('authorInput').focus(); return; }
     if (!state.picked.length) { toast('올릴 사진을 골라 주세요.'); return; }
+    if (videoRaw && !video) { toast('유튜브 주소를 확인해 주세요.'); $('videoInput').focus(); return; }
 
     state.uploading = true;
     lsSet(KEYS.author, author);
@@ -622,6 +1053,7 @@
     var total = state.picked.length;
     var okCount = 0;
     var failed = 0;
+    var prunedWarned = false;
     var queue = state.picked.slice();
 
     function setProgress(doneCount, text) {
@@ -644,29 +1076,50 @@
         } else {
           toast('올리지 못했습니다. 다시 시도해 주세요.');
         }
+        if (prunedWarned) {
+          setTimeout(function () {
+            toast('유튜브 링크·본인 수정은 서버 설정(SQL)을 한 번 실행하면 쓸 수 있어요.');
+          }, 2900);
+        }
         return;
       }
       var item = queue[i];
       setProgress(i, '사진을 줄이는 중… ' + (i + 1) + ' / ' + total);
 
       compressImage(item.file).then(function (res) {
+        var token = uuid();
         var row = {
           author: author,
           memo: memo,
-          image_data: res.dataUrl
+          image_data: res.dataUrl,
+          edit_token: token
         };
+        if (state.features.boards || state.mode === 'demo') row.board_id = state.boardId;
+        if (video) row.youtube_url = video.url;
+
         if (state.mode === 'demo') {
-          row.id = uuid();
-          row.created_at = new Date().toISOString();
+          var demoRow = {
+            id: token + '-demo',
+            board_id: state.boardId,
+            author: author,
+            memo: memo,
+            youtube_url: video ? video.url : '',
+            image_data: res.dataUrl,
+            created_at: new Date().toISOString()
+          };
+          demoRow.id = uuid();
           var demo = demoLoad();
-          demo.unshift(row);
+          demo.unshift(demoRow);
           demoSave(demo);
+          saveEditToken(demoRow.id, token);
           okCount++;
           step(i + 1);
           return;
         }
         setProgress(i, '서버에 올리는 중… ' + (i + 1) + ' / ' + total);
-        insertPost(row).then(function () {
+        insertPost(row).then(function (info) {
+          if (info.id) saveEditToken(info.id, token);
+          if (info.pruned) prunedWarned = true;
           okCount++;
           step(i + 1);
         }).catch(function (err) {
@@ -684,8 +1137,14 @@
   }
 
   /* ------------------------------------------------------------------ 라이트박스 */
+  function currentLightboxPost() {
+    if (state.lightboxIndex < 0) return null;
+    return state.posts[state.lightboxIndex] || null;
+  }
+
   function openLightbox(index) {
     if (index < 0 || index >= state.posts.length) return;
+    stopMusic();
     state.lightboxIndex = index;
     var p = state.posts[index];
     var img = $('lbImg');
@@ -696,6 +1155,19 @@
     $('lbDate').textContent = fmtFull(p.created_at);
     $('lbPrev').hidden = index <= 0;
     $('lbNext').hidden = index >= state.posts.length - 1;
+
+    var video = parseYouTube(p.youtube_url);
+    $('lbMusic').hidden = !video;
+    if (video) {
+      setMusicUI('idle', '영상 화면 없이 소리만 나옵니다');
+    } else {
+      $('lbPlay').textContent = '▶ 음악 재생';
+      $('lbMusicStatus').textContent = '';
+    }
+
+    var editBtn = $('lbEdit');
+    editBtn.hidden = !(isMine(p) && canEdit());
+
     openOverlay('lightbox');
   }
 
@@ -703,6 +1175,326 @@
     var next = state.lightboxIndex + delta;
     if (next < 0 || next >= state.posts.length) return;
     openLightbox(next);
+  }
+
+  /* ------------------------------------------------------- 유튜브 소리만 재생 */
+  var yt = {
+    ready: false, loading: false, queue: [], player: null,
+    videoId: '', ui: 'idle', hintTimer: null, watchdog: null
+  };
+
+  function ytResetDock() {
+    if (yt.player) { try { yt.player.destroy(); } catch (e) {} yt.player = null; }
+    var dock = $('ytDock');
+    if (dock) dock.innerHTML = '<div id="ytPlayer"></div>';
+  }
+
+  function ytFlushQueue() {
+    var q = yt.queue;
+    yt.queue = [];
+    q.forEach(function (fn) { try { fn(); } catch (e) { logWarn(e); } });
+  }
+
+  function logWarn(e) {
+    if (window.console && console.warn) console.warn(e);
+  }
+
+  function ensureYT(ok, fail) {
+    if (window.YT && window.YT.Player) { yt.ready = true; ok(); return; }
+    yt.queue.push(ok);
+    if (yt.onFail) yt.onFail = fail;
+    if (yt.loading) return;
+    yt.loading = true;
+    yt.onFail = fail;
+
+    var prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = function () {
+      if (typeof prev === 'function') { try { prev(); } catch (e) {} }
+      yt.ready = true; yt.loading = false;
+      ytFlushQueue();
+    };
+
+    var script = document.createElement('script');
+    script.src = 'https://www.youtube.com/iframe_api';
+    script.async = true;
+    script.onerror = function () {
+      yt.loading = false;
+      var f = yt.onFail; yt.onFail = null; yt.queue = [];
+      if (f) f();
+    };
+    document.head.appendChild(script);
+
+    var tries = 0;
+    var iv = setInterval(function () {
+      tries++;
+      if (window.YT && window.YT.Player) {
+        clearInterval(iv);
+        if (!yt.ready) { yt.ready = true; yt.loading = false; ytFlushQueue(); }
+      } else if (tries > 100) {           // 10초
+        clearInterval(iv);
+        if (!yt.ready) {
+          yt.loading = false;
+          var f2 = yt.onFail; yt.onFail = null; yt.queue = [];
+          if (f2) f2();
+        }
+      }
+    }, 100);
+  }
+
+  function setMusicUI(kind, message) {
+    yt.ui = kind;
+    var btn = $('lbPlay');
+    var status = $('lbMusicStatus');
+    if (!btn || !status) return;
+    btn.disabled = (kind === 'loading');
+    if (kind === 'playing') btn.textContent = '⏸ 일시정지';
+    else if (kind === 'paused') btn.textContent = '▶ 다시 재생';
+    else if (kind === 'ended') btn.textContent = '▶ 처음부터';
+    else if (kind === 'error') btn.textContent = '▶ 다시 시도';
+    else if (kind === 'loading') btn.textContent = '불러오는 중…';
+    else btn.textContent = '▶ 음악 재생';
+    status.textContent = message || '';
+    status.classList.toggle('bad', kind === 'error');
+  }
+
+  function stopMusic() {
+    clearTimeout(yt.hintTimer);
+    clearTimeout(yt.watchdog);
+    yt.videoId = '';
+    yt.ui = 'idle';
+    ytResetDock();
+    var btn = $('lbPlay');
+    var status = $('lbMusicStatus');
+    if (btn) { btn.textContent = '▶ 음악 재생'; btn.disabled = false; }
+    if (status) { status.textContent = ''; status.classList.remove('bad'); }
+  }
+
+  function startMusic(post) {
+    var v = parseYouTube(post.youtube_url);
+    if (!v) { setMusicUI('error', '유튜브 주소를 읽을 수 없어요.'); return; }
+    stopMusic();
+    yt.videoId = v.id;
+    setMusicUI('loading', '유튜브를 불러오는 중…');
+    ensureYT(function () {
+      if (yt.videoId !== v.id) return;
+      buildYTPlayer(v.id);
+    }, function () {
+      setMusicUI('error', '유튜브를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.');
+    });
+  }
+
+  function buildYTPlayer(videoId) {
+    ytResetDock();
+    var host = $('ytPlayer');
+    if (!host || !window.YT || !window.YT.Player) { setMusicUI('error', '유튜브를 불러오지 못했어요.'); return; }
+    try {
+      yt.player = new window.YT.Player(host, {
+        width: 320, height: 180, videoId: videoId,
+        playerVars: {
+          autoplay: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3,
+          modestbranding: 1, playsinline: 1, rel: 0, origin: location.origin
+        },
+        events: {
+          onReady: function (e) {
+            try { e.target.setVolume(85); } catch (err) {}
+            try { e.target.playVideo(); } catch (err) {}
+          },
+          onStateChange: function (e) { onYTState(e.data); },
+          onError: function (e) { onYTError(e.data); }
+        }
+      });
+    } catch (e) {
+      setMusicUI('error', '유튜브를 불러오지 못했어요.');
+      return;
+    }
+    clearTimeout(yt.watchdog);
+    yt.watchdog = setTimeout(function () {
+      if (yt.ui === 'loading') setMusicUI('paused', '재생 버튼을 한 번 더 눌러 주세요');
+    }, 6000);
+  }
+
+  function onYTState(code) {
+    if (code === 1) {
+      clearTimeout(yt.hintTimer);
+      clearTimeout(yt.watchdog);
+      setMusicUI('playing', '음악이 나오는 중');
+    } else if (code === 2) {
+      setMusicUI('paused', '음악을 잠시 멈췄어요');
+    } else if (code === 0) {
+      setMusicUI('ended', '음악이 끝났어요');
+    } else if (code === 3) {
+      if (yt.ui !== 'playing') setMusicUI('loading', '음악을 준비하는 중…');
+    } else if (code === 5 || code === -1) {
+      clearTimeout(yt.hintTimer);
+      yt.hintTimer = setTimeout(function () {
+        if (yt.ui !== 'playing') setMusicUI('paused', '재생 버튼을 한 번 더 눌러 주세요');
+      }, 3200);
+    }
+  }
+
+  function onYTError(code) {
+    clearTimeout(yt.watchdog);
+    var msg;
+    if (code === 101 || code === 150) msg = '이 영상은 다른 사이트에서 재생할 수 없게 막혀 있어요.';
+    else if (code === 100) msg = '영상을 찾을 수 없어요(삭제되었거나 비공개).';
+    else if (code === 2 || code === 5) msg = '유튜브에서 이 영상을 재생하지 못했어요.';
+    else if (code === 153 || code === 152) msg = '유튜브가 재생을 잠시 막았어요. 다시 시도해 주세요.';
+    else msg = '유튜브에서 재생하지 못했어요. (' + code + ')';
+    setMusicUI('error', msg);
+  }
+
+  function toggleMusic() {
+    var post = currentLightboxPost();
+    if (!post) return;
+    var v = parseYouTube(post.youtube_url);
+    if (!v) { setMusicUI('error', '유튜브 주소를 읽을 수 없어요.'); return; }
+
+    if (yt.ui === 'playing') {
+      try { yt.player.pauseVideo(); } catch (e) {}
+      return;
+    }
+    if (yt.player && yt.videoId === v.id) {
+      if (yt.ui === 'ended') { try { yt.player.seekTo(0, true); } catch (e) {} }
+      setMusicUI('loading', '음악을 준비하는 중…');
+      try { yt.player.playVideo(); } catch (e) {}
+      return;
+    }
+    startMusic(post);
+  }
+
+  /* -------------------------------------------------------------------- 내 글 수정 */
+  var edit = { post: null, picked: null, url: '' };
+
+  function openEdit(post) {
+    if (!post) return;
+    if (!isMine(post)) { toast('이 기기에서 올린 글만 고칠 수 있어요.'); return; }
+    if (!canEdit()) { toast('본인 글 수정은 서버 설정(SQL) 후에 쓸 수 있어요.'); return; }
+    edit.post = post;
+    edit.picked = null;
+    if (edit.url) { try { URL.revokeObjectURL(edit.url); } catch (e) {} }
+    edit.url = '';
+    $('editAuthor').value = post.author || '';
+    $('editMemo').value = post.memo || '';
+    $('editVideo').value = post.youtube_url || '';
+    var videoField = $('editVideoField');
+    if (videoField) videoField.hidden = !canUseYouTube();
+    updateVideoHint('editVideo', 'editVideoHint', '유튜브 주소를 넣으면 크게 보기에서 영상 화면 없이 노래만 나옵니다.');
+    $('editPhotoInput').value = '';
+    renderEditPhoto();
+    $('editError').hidden = true;
+    openOverlay('editSheet');
+    setTimeout(function () { $('editAuthor').focus(); $('editAuthor').select(); }, 120);
+  }
+
+  function renderEditPhoto() {
+    var host = $('editPhotoPreview');
+    var post = edit.post;
+    if (!post) { host.innerHTML = ''; return; }
+    var src = edit.picked ? edit.url : post.image_data;
+    var label = edit.picked ? '새 사진으로 바꿉니다' : '사진 바꾸기 (선택)';
+    host.innerHTML = '<div class="edit-photo">' +
+      '<img src="' + src + '" alt="현재 사진" />' +
+      '<div class="edit-photo-side">' +
+        '<p>' + esc(label) + '</p>' +
+        '<button id="btnEditPickPhoto" class="ghost-btn small" type="button">사진 고르기</button>' +
+        (edit.picked ? ' <button id="btnEditUndoPhoto" class="link-btn" type="button">되돌리기</button>' : '') +
+      '</div></div>';
+    var pick = $('btnEditPickPhoto');
+    if (pick) pick.addEventListener('click', function () { $('editPhotoInput').click(); });
+    var undo = $('btnEditUndoPhoto');
+    if (undo) undo.addEventListener('click', function () {
+      edit.picked = null;
+      if (edit.url) { try { URL.revokeObjectURL(edit.url); } catch (e) {} }
+      edit.url = '';
+      $('editPhotoInput').value = '';
+      renderEditPhoto();
+    });
+  }
+
+  function saveEdit() {
+    var post = edit.post;
+    if (!post) return;
+    var author = $('editAuthor').value.trim();
+    var memo = $('editMemo').value.trim();
+    var videoRaw = ($('editVideo').value || '').trim();
+    var video = parseYouTube(videoRaw);
+    if (!author) { showEditError('작성자 이름을 적어 주세요.'); $('editAuthor').focus(); return; }
+    if (videoRaw && !video) { showEditError('유튜브 주소를 확인해 주세요.'); $('editVideo').focus(); return; }
+
+    var token = ownToken(post);
+    if (!token) { showEditError('이 기기에서 올린 글만 고칠 수 있어요.'); return; }
+
+    var btn = $('btnSaveEdit');
+    btn.disabled = true;
+    btn.textContent = '저장 중…';
+    $('editError').hidden = true;
+
+    function finish(fields) {
+      btn.disabled = false;
+      btn.textContent = '저장';
+      post.author = fields.author;
+      post.memo = fields.memo;
+      post.youtube_url = fields.youtube_url;
+      if (fields.image_data) post.image_data = fields.image_data;
+      var inLightbox = !$('lightbox').hidden;
+      var lbIndex = state.lightboxIndex;
+      closeOverlay('editSheet');
+      render();
+      if (inLightbox && lbIndex >= 0 && lbIndex < state.posts.length) openLightbox(lbIndex);
+      toast('고쳤습니다.');
+    }
+
+    function fail(err) {
+      btn.disabled = false;
+      btn.textContent = '저장';
+      showEditError((err && err.message) || '고치지 못했습니다.');
+    }
+
+    function applyLocal(imageData) {
+      var fields = {
+        author: author, memo: memo,
+        youtube_url: video ? video.url : '',
+        image_data: imageData || null
+      };
+      if (state.mode === 'demo') {
+        var list = demoLoad();
+        list.forEach(function (p) {
+          if (p.id !== post.id) return;
+          p.author = author; p.memo = memo; p.youtube_url = fields.youtube_url;
+          if (imageData) p.image_data = imageData;
+        });
+        demoSave(list);
+        finish(fields);
+        return;
+      }
+      rpc('photo_board_update_own_post', {
+        p_post_id: post.id,
+        p_edit_token: token,
+        p_author: author,
+        p_memo: memo,
+        p_youtube_url: fields.youtube_url || null,
+        p_image_data: imageData || null
+      }).then(function (res) {
+        if (scalarBool(res)) finish(fields);
+        else fail(new Error('고치지 못했습니다. 이 기기에서 올린 글인지 확인해 주세요.'));
+      }).catch(fail);
+    }
+
+    if (edit.picked) {
+      btn.textContent = '사진 줄이는 중…';
+      compressImage(edit.picked).then(function (res) {
+        btn.textContent = '저장 중…';
+        applyLocal(res.dataUrl);
+      }).catch(function () { fail(new Error('사진을 읽지 못했습니다.')); });
+    } else {
+      applyLocal(null);
+    }
+  }
+
+  function showEditError(msg) {
+    var box = $('editError');
+    box.hidden = false;
+    box.textContent = msg;
   }
 
   /* -------------------------------------------------------------------- 인쇄 */
@@ -862,9 +1654,15 @@
     if (id === 'uploadSheet' && state.uploading) return;
     $(id).hidden = true;
     if (!document.querySelector('.overlay:not([hidden])')) document.body.classList.remove('modal-open');
-    if (id === 'lightbox') { state.lightboxIndex = -1; $('lbImg').src = ''; }
+    if (id === 'lightbox') { state.lightboxIndex = -1; $('lbImg').src = ''; stopMusic(); }
     if (id === 'printSheet') $('previewHost').innerHTML = '';
     if (id === 'adminSheet') { $('adminPass').value = ''; $('adminError').hidden = true; }
+    if (id === 'editSheet') {
+      edit.post = null; edit.picked = null;
+      if (edit.url) { try { URL.revokeObjectURL(edit.url); } catch (e) {} }
+      edit.url = '';
+    }
+    if (id === 'confirmSheet' && confirmResolver) { var r = confirmResolver; confirmResolver = null; r(false); }
   }
 
   function closeAllOverlays() {
@@ -872,9 +1670,167 @@
       .forEach(function (o) { closeOverlay(o.id); });
   }
 
+  /* ---------------------------------------------------------- 인앱 확인 창 */
+  var confirmResolver = null;
+
+  function askConfirm(opts) {
+    $('confirmTitle').textContent = opts.title || '확인';
+    $('confirmText').textContent = opts.text || '';
+    $('confirmOk').textContent = opts.ok || '삭제';
+    $('confirmOk').className = 'primary-btn' + (opts.danger === false ? '' : ' danger-btn');
+    openOverlay('confirmSheet');
+    return new Promise(function (resolve) { confirmResolver = resolve; });
+  }
+
+  function answerConfirm(ok) {
+    var r = confirmResolver;
+    confirmResolver = null;
+    closeOverlay('confirmSheet');
+    if (r) r(!!ok);
+  }
+
+  /* -------------------------------------------------------------------- 보드 관리 */
+  function createBoard(title) {
+    if (state.mode === 'demo') {
+      var list = demoBoards();
+      var id = 'b-' + uuid().replace(/-/g, '').slice(0, 10);
+      var sort = list.reduce(function (m, b) { return Math.max(m, b.sort_order || 0); }, 0) + 1;
+      list.push({ id: id, title: title, sort_order: sort });
+      writeJSON(KEYS.demoBoards, list);
+      state.boards = demoBoards();
+      return Promise.resolve({ id: id, title: title });
+    }
+    return rpc('photo_board_create_board', { pass: state.pass, p_title: title }).then(function (res) {
+      if (!res || !res.id) throw PostError('보드를 만들지 못했습니다. 관리자 비밀번호나 이름을 확인해 주세요.', 'board');
+      return res;
+    });
+  }
+
+  function renameBoard(id, title) {
+    if (state.mode === 'demo') {
+      var list = demoBoards();
+      list.forEach(function (b) { if (b.id === id) b.title = title; });
+      writeJSON(KEYS.demoBoards, list);
+      state.boards = demoBoards();
+      return Promise.resolve(true);
+    }
+    return rpc('photo_board_rename_board', { pass: state.pass, p_board_id: id, p_title: title });
+  }
+
+  function deleteBoard(id) {
+    if (id === CONFIG.DEFAULT_BOARD) return Promise.resolve(false);
+    if (state.mode === 'demo') {
+      writeJSON(KEYS.demoBoards, demoBoards().filter(function (b) { return b.id !== id; }));
+      demoSave(demoLoad().filter(function (p) { return (p.board_id || CONFIG.DEFAULT_BOARD) !== id; }));
+      state.boards = demoBoards();
+      return Promise.resolve(true);
+    }
+    return rpc('photo_board_delete_board', { pass: state.pass, p_board_id: id });
+  }
+
+  var boardEdit = { mode: 'create', id: null };
+
+  function openBoardSheet(mode, id) {
+    boardEdit.mode = mode;
+    boardEdit.id = id || null;
+    var b = id ? boardById(id) : null;
+    $('boardSheetTitle').textContent = mode === 'create' ? '새 보드 만들기' : '보드 이름 바꾸기';
+    $('boardSheetLead').textContent = mode === 'create'
+      ? '보드를 하나 더 만들면 사진을 주제별로 나눠 담을 수 있어요. (예: 1반, 2반, 운동회)'
+      : '이 보드의 이름을 바꿉니다. 안에 있는 사진은 그대로 남아요.';
+    $('boardTitleInput').value = b ? b.title : '';
+    $('boardError').hidden = true;
+    $('btnSaveBoard').textContent = mode === 'create' ? '만들기' : '저장';
+    $('btnSaveBoard').disabled = false;
+    openOverlay('boardSheet');
+    setTimeout(function () { $('boardTitleInput').focus(); $('boardTitleInput').select(); }, 120);
+  }
+
+  function submitBoardSheet(ev) {
+    if (ev) ev.preventDefault();
+    if (!ensurePass()) return;
+    var title = $('boardTitleInput').value.trim();
+    if (!title) { showBoardError('보드 이름을 적어 주세요.'); $('boardTitleInput').focus(); return; }
+    if (title.length > CONFIG.MAX_TITLE) { showBoardError('이름은 ' + CONFIG.MAX_TITLE + '자까지 쓸 수 있어요.'); return; }
+
+    var btn = $('btnSaveBoard');
+    btn.disabled = true;
+    var mode = boardEdit.mode;
+    var targetId = boardEdit.id;
+    var work = mode === 'create' ? createBoard(title) : renameBoard(targetId, title);
+
+    work.then(function (res) {
+      btn.disabled = false;
+      if (mode === 'rename' && !scalarBool(res)) {
+        showBoardError('이름을 바꾸지 못했습니다. 관리자 비밀번호를 확인해 주세요.');
+        return;
+      }
+      closeOverlay('boardSheet');
+      return loadBoards().then(function () {
+        if (mode === 'create' && res && res.id) {
+          state.boardId = res.id;
+          state.posts = [];
+          state.loaded = false;
+          renderBoards();
+          syncUrl();
+          render();
+          return loadFirst().then(function () {
+            toast('‘' + title + '’ 보드를 만들었습니다.');
+          });
+        }
+        renderBoards();
+        toast('보드 이름을 바꿨습니다.');
+      });
+    }).catch(function (err) {
+      btn.disabled = false;
+      showBoardError(err.message + (err.detail ? ' — ' + err.detail.slice(0, 100) : ''));
+    });
+  }
+
+  function showBoardError(msg) {
+    var box = $('boardError');
+    box.hidden = false;
+    box.textContent = msg;
+  }
+
+  function askDeleteBoard() {
+    var id = state.boardId;
+    if (id === CONFIG.DEFAULT_BOARD) { toast('기본 보드는 지울 수 없어요.'); return; }
+    if (!ensurePass()) return;
+    var b = boardById(id);
+    var count = state.posts.length;
+    askConfirm({
+      title: '보드를 지울까요?',
+      text: '‘' + (b ? b.title : '이 보드') + '’ 보드' +
+        (count ? '와 그 안의 사진 ' + count + '장이' : '가') + ' 함께 지워집니다. 되돌릴 수 없어요.',
+      ok: '보드 삭제'
+    }).then(function (ok) {
+      if (!ok) return;
+      deleteBoard(id).then(function (res) {
+        if (!scalarBool(res)) { toast('보드를 지우지 못했습니다. 관리자 비밀번호를 확인해 주세요.'); return; }
+        state.boardId = CONFIG.DEFAULT_BOARD;
+        state.posts = [];
+        state.loaded = false;
+        state.selected.clear();
+        return loadBoards().then(function () {
+          renderBoards();
+          syncUrl();
+          render();
+          loadFirst();
+          toast('보드를 지웠습니다.');
+        });
+      }).catch(function (err) { toast(err.message); });
+    });
+  }
+
   /* -------------------------------------------------------------------- 관리자 */
   function openAdmin() {
     if (state.admin) { setAdmin(false); toast('관리자 모드에서 나왔습니다.'); return; }
+    openAdminSheet();
+  }
+
+  /* 비밀번호를 다시 받아야 할 때(관리자 모드 유지한 채) 쓰는 입구 */
+  function openAdminSheet() {
     var sheet = $('adminSheet');
     var demoNote = sheet.querySelector('.demo-note');
     if (state.mode === 'demo') {
@@ -966,8 +1922,10 @@
       ctx.fillText(String(i + 1), s.w / 2, s.h * 0.6);
       demo.unshift({
         id: uuid(),
+        board_id: state.boardId,
         author: s.a,
         memo: s.t,
+        youtube_url: '',
         image_data: c.toDataURL('image/jpeg', 0.8),
         created_at: new Date(Date.now() - i * 3600 * 1000).toISOString()
       });
@@ -988,6 +1946,25 @@
     });
     $('btnMore').addEventListener('click', loadMore);
     $('btnSeed').addEventListener('click', seedDemoPhotos);
+
+    // 관리자: 모두 선택 / 모두 해제
+    $('btnSelectAll').addEventListener('click', toggleSelectAll);
+
+    // 보드 탭
+    $('boardTabs').addEventListener('click', function (e) {
+      var tab = e.target.closest('.board-tab');
+      if (!tab) return;
+      var id = tab.dataset.board;
+      if (id && id !== state.boardId) switchBoard(id);
+    });
+    $('btnNewBoard').addEventListener('click', function () { openBoardSheet('create'); });
+    $('btnRenameBoard').addEventListener('click', function () { openBoardSheet('rename', state.boardId); });
+    $('btnDeleteBoard').addEventListener('click', askDeleteBoard);
+    $('boardForm').addEventListener('submit', submitBoardSheet);
+
+    // 확인 창
+    $('confirmOk').addEventListener('click', function () { answerConfirm(true); });
+    $('confirmCancel').addEventListener('click', function () { answerConfirm(false); });
 
     // 오버레이 닫기
     document.querySelectorAll('[data-close]').forEach(function (b) {
@@ -1026,8 +2003,34 @@
 
     $('authorInput').addEventListener('input', updateUploadBtn);
     $('authorInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('memoInput').focus(); });
-    $('memoInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') doUpload(); });
+    $('memoInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('videoInput').focus(); });
+    $('videoInput').addEventListener('input', function () {
+      updateVideoHint('videoInput', 'videoHint', '유튜브 주소를 넣으면 크게 보기에서 영상 화면 없이 노래만 나옵니다.');
+    });
     $('btnDoUpload').addEventListener('click', doUpload);
+
+    // 내 글 수정 시트
+    $('editVideo').addEventListener('input', function () {
+      updateVideoHint('editVideo', 'editVideoHint', '유튜브 주소를 넣으면 크게 보기에서 영상 화면 없이 노래만 나옵니다.');
+    });
+    $('editPhotoInput').addEventListener('change', function () {
+      var f = this.files && this.files[0];
+      if (!f) return;
+      if (!/^image\//.test(f.type) && !/\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i.test(f.name)) {
+        toast('사진 파일을 골라 주세요.'); return;
+      }
+      if (f.size > CONFIG.MAX_FILE_MB * 1024 * 1024) {
+        toast('파일이 너무 큽니다(최대 ' + CONFIG.MAX_FILE_MB + 'MB).'); return;
+      }
+      if (edit.url) { try { URL.revokeObjectURL(edit.url); } catch (e) {} }
+      edit.picked = f;
+      edit.url = URL.createObjectURL(f);
+      renderEditPhoto();
+    });
+    $('btnSaveEdit').addEventListener('click', saveEdit);
+    $('btnDeleteOwn').addEventListener('click', function () {
+      if (edit.post) deleteOwn(edit.post.id, true);
+    });
 
     // 관리자
     $('adminForm').addEventListener('submit', tryUnlock);
@@ -1040,8 +2043,13 @@
       var tool = e.target.closest('.tool-btn');
       if (tool) {
         e.stopPropagation();
-        if (tool.dataset.act === 'view') openLightbox(parseInt(card.dataset.index, 10));
-        if (tool.dataset.act === 'delete') deleteOne(id);
+        var act = tool.dataset.act;
+        if (act === 'view') openLightbox(parseInt(card.dataset.index, 10));
+        else if (act === 'edit') openEdit(postById(id));
+        else if (act === 'delete') {
+          if (state.admin) deleteOne(id);
+          else deleteOwn(id, false);
+        }
         return;
       }
       if (state.admin) toggleSelect(id);
@@ -1079,6 +2087,11 @@
     // 라이트박스
     $('lbPrev').addEventListener('click', function () { moveLightbox(-1); });
     $('lbNext').addEventListener('click', function () { moveLightbox(1); });
+    $('lbPlay').addEventListener('click', toggleMusic);
+    $('lbEdit').addEventListener('click', function () {
+      var p = currentLightboxPost();
+      if (p) openEdit(p);
+    });
 
     // 키보드
     document.addEventListener('keydown', function (e) {
@@ -1121,6 +2134,37 @@
     });
   }
 
+  /* ------------------------------------------------------- 서버에 새 기능 있는지 */
+  function probeFeatures() {
+    if (state.mode === 'demo') {
+      state.features = { boards: true, youtube: true, edit: true };
+      state.schemaFull = false;
+      return Promise.resolve(state.features);
+    }
+    return rpc('photo_board_features', {}).then(function (res) {
+      var ok = res && typeof res === 'object' && (res.schema || res.boards || res.edit || res.youtube);
+      if (ok) {
+        state.features = { boards: !!res.boards, youtube: !!res.youtube, edit: !!res.edit };
+        state.schemaFull = true;
+      } else {
+        state.features = { boards: false, youtube: false, edit: false };
+        state.schemaFull = false;
+      }
+      return state.features;
+    }).catch(function (err) {
+      if (err.kind === 'offline') {
+        enterDemo();
+        state.features = { boards: true, youtube: true, edit: true };
+        state.schemaFull = false;
+        return state.features;
+      }
+      // 함수가 아직 없음(= SQL 미적용)
+      state.features = { boards: false, youtube: false, edit: false };
+      state.schemaFull = false;
+      return state.features;
+    });
+  }
+
   /* -------------------------------------------------------------------- 시작 */
   function boot() {
     var savedPass = ssGet(KEYS.pass) || '';
@@ -1132,17 +2176,37 @@
       $('adminBadge').hidden = false;
       $('btnAdminLabel').textContent = '나가기';
     }
-    loadFirst().then(function () {
-      window.__pbReady = true;
-      window.__pbMode = state.mode;
-    });
+
+    probeFeatures()
+      .then(function () { return loadBoards(); })
+      .then(function () {
+        var wanted = boardFromUrl();
+        state.boardId = wanted && boardById(wanted) ? wanted : CONFIG.DEFAULT_BOARD;
+        if (wanted && state.boardId !== wanted) {
+          // 링크의 보드가 없으면 기본 보드로 (URL 도 정리)
+          syncUrl();
+        }
+        renderBoards();
+        updateAdminBar();
+        return loadFirst();
+      })
+      .then(function () {
+        window.__pbReady = true;
+        window.__pbMode = state.mode;
+      });
   }
 
   // 바깥에서 검사할 수 있게 최소한만 노출
   window.__pb = {
     state: state,
     loadFirst: loadFirst,
-    pagesFor: pagesFor
+    pagesFor: pagesFor,
+    switchBoard: switchBoard,
+    parseYouTube: parseYouTube,
+    openLightbox: openLightbox,
+    openEdit: openEdit,
+    toggleSelectAll: toggleSelectAll,
+    boards: function () { return state.boards; }
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
