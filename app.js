@@ -2129,8 +2129,21 @@
   function pollOnce() {
     if (state.mode === 'demo') return;
     countPosts().then(function (n) {
-      if (n == null) return;
-      if (n !== state.posts.length) loadFirst();
+      if (n != null) {
+        if (n !== state.posts.length) loadFirst();
+        return;
+      }
+      // 개수(content-range)를 못 받는 서버 설정이면 '가장 최근 글'만 비교한다.
+      var q = CONFIG.TABLE + '?select=id' +
+        (state.schemaFull ? '&board_id=eq.' + encodeURIComponent(state.boardId) : '') +
+        '&order=created_at.desc&limit=1';
+      fetch(rest(q), { headers: apiHeaders() }).then(function (res) {
+        if (!res.ok) return null;
+        return res.json();
+      }).then(function (rows) {
+        if (!rows || !rows.length) return;
+        if (!state.posts.length || state.posts[0].id !== rows[0].id) loadFirst();
+      }).catch(function () {});
     });
   }
 
