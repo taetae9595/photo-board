@@ -704,6 +704,7 @@ body.admin .card .card-tools { display: flex; }
     left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom));
     transform: none; max-width: none;
     padding: 8px 8px 8px 14px; gap: 8px;
+    justify-content: space-between;
   }
   .selbar-count { font-size: 12.5px; }
   .selbar-count strong { font-size: 15px; }
