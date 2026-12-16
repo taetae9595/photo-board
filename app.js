@@ -203,7 +203,10 @@
     lightboxIndex: -1,
     uploading: false,
     downloading: false,
-    polling: null
+    polling: null,
+    serverCount: null,      // 마지막으로 화면에 반영한 서버 전체 글 수 (모르면 null)
+    serverTopId: null,      // 마지막으로 화면에 반영한 최상단 글 id
+    pollBusy: false
   };
 
   /* ------------------------------------------------- 내 글 열쇠(edit_token) */
@@ -266,20 +269,43 @@
     state.features = { boards: false, youtube: false, edit: false };
   }
 
-  function fetchPostList(cols, withBoard, limit, offset) {
+  function fetchPostList(cols, withBoard, limit, offset, withCount) {
     var q = CONFIG.TABLE + '?select=' + cols;
     if (withBoard) q += '&board_id=eq.' + encodeURIComponent(state.boardId);
     q += '&order=created_at.desc&limit=' + limit + '&offset=' + (offset || 0);
-    return fetch(rest(q), { headers: apiHeaders() });
+    return fetch(rest(q), { headers: apiHeaders(withCount ? { 'Prefer': 'count=exact' } : null) });
   }
 
-  function listPosts(limit, offset) {
+  // content-range: '0-11/15' 또는 '*/15' → 15. 개수를 못 받으면 null.
+  function countFromRange(res) {
+    if (!res || !res.headers) return null;
+    var cr = res.headers.get('content-range') || '';
+    var m = cr.match(/\/(\d+)/);
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  // 화면에 반영한 시점의 서버 상태를 기억한다. 새 글 확인은 이 값과 비교한다.
+  function rememberServerState(count) {
+    state.serverCount = (count == null ? null : count);
+    state.serverTopId = state.posts.length ? state.posts[0].id : null;
+  }
+
+  // 이 기기에서 지운 만큼 기준값을 낮춰 둔다(곧바로 다시 불러오지 않도록).
+  function noteRemoved(removed) {
+    if (state.mode === 'demo') return;
+    if (state.serverCount == null || !removed) return;
+    rememberServerState(Math.max(0, state.serverCount - removed));
+  }
+
+  // 돌려주는 값: { rows: 글 배열, count: 서버 전체 글 수(요청했을 때만, 모르면 null) }
+  function listPosts(limit, offset, withCount) {
     function attempt(full) {
-      return fetchPostList(full ? SELECT_FULL : SELECT_BASIC, full, limit, offset).then(function (res) {
+      return fetchPostList(full ? SELECT_FULL : SELECT_BASIC, full, limit, offset, withCount).then(function (res) {
         if (res.ok) {
+          var total = withCount ? countFromRange(res) : null;
           return res.json().then(function (rows) {
             if (!full) markLegacySchema();
-            return rows;
+            return { rows: (rows || []), count: total };
           });
         }
         return res.text().then(function (t) {
@@ -725,10 +751,11 @@
       render();
       return Promise.resolve();
     }
-    return listPosts(limit, 0).then(function (rows) {
+    return listPosts(limit, 0, true).then(function (res) {
       exitDemo();
-      state.posts = (rows || []).map(normalizePost);
+      state.posts = (res.rows || []).map(normalizePost);
       state.loaded = true;
+      rememberServerState(res.count);
       pruneSelection();
       render();
     }).catch(function (err) {
@@ -737,6 +764,7 @@
         var demoAll = demoLoad();
         state.posts = demoAll.filter(function (p) { return (p.board_id || CONFIG.DEFAULT_BOARD) === state.boardId; });
         state.loaded = true;
+        rememberServerState(null);
         render();
       } else {
         toast(err.message);
@@ -768,10 +796,10 @@
     var btn = $('btnMore');
     btn.disabled = true;
     btn.textContent = '불러오는 중…';
-    listPosts(CONFIG.PAGE_SIZE, state.posts.length).then(function (rows) {
+    listPosts(CONFIG.PAGE_SIZE, state.posts.length).then(function (res) {
       var seen = {};
       state.posts.forEach(function (p) { seen[p.id] = true; });
-      (rows || []).forEach(function (r) {
+      (res.rows || []).forEach(function (r) {
         if (!seen[r.id]) { state.posts.push(normalizePost(r)); seen[r.id] = true; }
       });
       render();
@@ -1125,6 +1153,7 @@
       if (okCount > 0) {
         state.posts = state.posts.filter(function (p) { return ids.indexOf(p.id) === -1; });
         ids.forEach(function (id) { state.selected.delete(id); dropEditToken(id); });
+        noteRemoved(okCount);
         render();
         toast(okCount + '장을 삭제했습니다.');
       }
@@ -1192,6 +1221,7 @@
       dropEditToken(id);
       state.posts = state.posts.filter(function (p) { return p.id !== id; });
       state.selected.delete(id);
+      noteRemoved(1);
       if (fromSheet) closeOverlay('editSheet');
       if (!$('lightbox').hidden) closeOverlay('lightbox');
       render();
@@ -2530,24 +2560,37 @@
     }, CONFIG.POLL_MS);
   }
 
+  // 새 글 확인: 화면에 불러온 장수(state.posts.length)가 아니라,
+  // 마지막으로 반영한 서버 전체 개수(serverCount)와 최상단 글 id 를 기준으로
+  // 실제 변동(추가·삭제)이 있을 때만 다시 불러온다.
+  // (12장씩 불러오므로 13장 이상 보드에서 장수와 전체 개수가 늘 달라 깜빡이던 문제)
   function pollOnce() {
     if (state.mode === 'demo') return;
-    countPosts().then(function (n) {
-      if (n != null) {
-        if (n !== state.posts.length) loadFirst();
-        return;
-      }
-      // 개수(content-range)를 못 받는 서버 설정이면 '가장 최근 글'만 비교한다.
-      var q = CONFIG.TABLE + '?select=id' +
-        (state.schemaFull ? '&board_id=eq.' + encodeURIComponent(state.boardId) : '') +
-        '&order=created_at.desc&limit=1';
-      fetch(rest(q), { headers: apiHeaders() }).then(function (res) {
-        if (!res.ok) return null;
-        return res.json();
-      }).then(function (rows) {
-        if (!rows || !rows.length) return;
-        if (!state.posts.length || state.posts[0].id !== rows[0].id) loadFirst();
-      }).catch(function () {});
+    if (state.pollBusy) return;
+    state.pollBusy = true;
+    var q = CONFIG.TABLE + '?select=id' +
+      (state.schemaFull ? '&board_id=eq.' + encodeURIComponent(state.boardId) : '') +
+      '&order=created_at.desc&limit=1';
+    fetch(rest(q), { headers: apiHeaders({ 'Prefer': 'count=exact' }) }).then(function (res) {
+      if (!res.ok) return null;
+      var n = countFromRange(res);
+      return res.json().then(function (rows) {
+        return { count: n, topId: (rows && rows.length && rows[0].id) || '' };
+      });
+    }).catch(function () { return null; }).then(function (probe) {
+      state.pollBusy = false;
+      if (!probe) return;
+      if (state.mode === 'demo') return;
+
+      var topId = state.posts.length ? state.posts[0].id : '';
+      var countChanged = probe.count != null && state.serverCount != null && probe.count !== state.serverCount;
+      // 개수를 못 받는 서버 설정이면 최상단 글 id 로 판단한다.
+      var topChanged = !!probe.topId && probe.topId !== topId;
+      if (countChanged || topChanged) { loadFirst(); return; }
+
+      // 첫 기준값이 없던 경우(카운트를 못 받는 서버)에는 지금 값을 기준으로만 삼는다.
+      if (state.serverCount == null && probe.count != null) state.serverCount = probe.count;
+      if (!state.serverTopId && probe.topId) state.serverTopId = probe.topId;
     });
   }
 
@@ -2623,6 +2666,7 @@
     openLightbox: openLightbox,
     openEdit: openEdit,
     toggleSelectAll: toggleSelectAll,
+    pollOnce: pollOnce,
     zoomInfo: function () { return { scale: zoom.scale, tx: zoom.tx, ty: zoom.ty, dragging: zoom.dragging }; },
     boards: function () { return state.boards; }
   };
