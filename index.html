@@ -331,22 +331,36 @@
 
 <!-- ======================= 크게 보기 ======================= -->
 <div id="lightbox" class="lightbox" hidden>
-  <button class="lb-close" type="button" data-close="lightbox" aria-label="닫기">✕</button>
-  <button class="lb-nav prev" type="button" id="lbPrev" aria-label="이전 사진">‹</button>
-  <figure class="lb-figure">
-    <img id="lbImg" alt="" />
-    <div id="lbMusic" class="lb-music" hidden>
-      <button id="lbPlay" class="lb-play" type="button">▶ 음악 재생</button>
-      <span id="lbMusicStatus" class="lb-music-status"></span>
+  <div class="lb-top">
+    <div class="lb-zoom" role="group" aria-label="사진 확대·축소">
+      <button id="lbZoomOut" class="lb-zbtn" type="button" aria-label="축소" title="축소 (－)">－</button>
+      <button id="lbZoomValue" class="lb-zval" type="button" aria-label="현재 배율 100%, 눌러서 맞춤">100%</button>
+      <button id="lbZoomIn" class="lb-zbtn" type="button" aria-label="확대" title="확대 (＋)">＋</button>
     </div>
-    <figcaption>
-      <strong id="lbAuthor"></strong>
-      <span id="lbMemo"></span>
-      <time id="lbDate"></time>
+    <span class="lb-zoom-hint" aria-hidden="true">휠·더블클릭 확대 · 끌어서 이동</span>
+    <button class="lb-close" type="button" data-close="lightbox" aria-label="닫기">✕</button>
+  </div>
+
+  <button class="lb-nav prev" type="button" id="lbPrev" aria-label="이전 사진">‹</button>
+  <div id="lbStage" class="lb-stage">
+    <img id="lbImg" alt="" draggable="false" />
+  </div>
+  <button class="lb-nav next" type="button" id="lbNext" aria-label="다음 사진">›</button>
+
+  <figure class="lb-figure">
+    <figcaption class="lb-info">
+      <div class="lb-meta">
+        <strong id="lbAuthor"></strong>
+        <span id="lbMemo"></span>
+        <time id="lbDate"></time>
+      </div>
+      <div id="lbMusic" class="lb-music" hidden>
+        <button id="lbPlay" class="lb-play" type="button">▶ 음악 재생</button>
+        <span id="lbMusicStatus" class="lb-music-status"></span>
+      </div>
       <button id="lbEdit" class="lb-chip" type="button" hidden>✎ 내 글 수정</button>
     </figcaption>
   </figure>
-  <button class="lb-nav next" type="button" id="lbNext" aria-label="다음 사진">›</button>
 </div>
 
 <!-- 유튜브 소리만 재생: 화면 밖에 두어 영상은 보이지 않고 소리만 난다 -->

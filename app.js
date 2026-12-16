@@ -1142,6 +1142,92 @@
     return state.posts[state.lightboxIndex] || null;
   }
 
+  /* ----------------------------------------------- 확대·축소 + 끌어서 이동 */
+  var ZOOM_STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5];
+  var ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1];
+  var ZOOM_DBL = 2.5;
+  var zoom = {
+    scale: 1, tx: 0, ty: 0,
+    dragging: false, moved: false, pointerId: null,
+    startX: 0, startY: 0, startTx: 0, startTy: 0
+  };
+
+  // 사진을 화면(사진 영역)에 꽉 차게 맞춘다 — 작은 사진도 늘려 보여 준다(최대 2.5배).
+  function fitImage() {
+    var img = $('lbImg'), stage = $('lbStage');
+    if (!img || !stage || !img.naturalWidth || !img.naturalHeight) return;
+    var pad = stage.clientWidth <= 480 ? 4 : 14;
+    var W = Math.max(40, stage.clientWidth - pad);
+    var H = Math.max(40, stage.clientHeight - 2);
+    var ar = img.naturalWidth / img.naturalHeight;
+    var w = Math.min(W, H * ar, img.naturalWidth * 2.5);
+    var h = w / ar;
+    img.style.width = Math.round(w) + 'px';
+    img.style.height = Math.round(h) + 'px';
+  }
+
+  function paintZoom(animate) {
+    var img = $('lbImg'), stage = $('lbStage');
+    if (!img || !stage) return;
+    img.style.transition = animate ? 'transform .16s ease-out' : 'none';
+    img.style.transform = 'translate(' + zoom.tx.toFixed(2) + 'px, ' + zoom.ty.toFixed(2) + 'px) scale(' + zoom.scale.toFixed(3) + ')';
+
+    var val = $('lbZoomValue');
+    if (val) {
+      val.textContent = Math.round(zoom.scale * 100) + '%';
+      val.setAttribute('aria-label', '현재 배율 ' + Math.round(zoom.scale * 100) + '%, 눌러서 맞춤');
+    }
+    if ($('lbZoomIn')) $('lbZoomIn').disabled = zoom.scale >= ZOOM_MAX - 0.001;
+    if ($('lbZoomOut')) $('lbZoomOut').disabled = zoom.scale <= 1.001;
+
+    stage.classList.toggle('zoomed', zoom.scale > 1.001);
+    stage.classList.toggle('dragging', zoom.dragging);
+  }
+
+  // 확대한 사진이 화면 밖으로 완전히 사라지지 않도록 이동 범위를 제한한다.
+  function clampZoomPan() {
+    var img = $('lbImg'), stage = $('lbStage');
+    if (!img || !stage) return;
+    var maxX = Math.max(0, (img.clientWidth * zoom.scale - stage.clientWidth) / 2);
+    var maxY = Math.max(0, (img.clientHeight * zoom.scale - stage.clientHeight) / 2);
+    zoom.tx = Math.min(maxX, Math.max(-maxX, zoom.tx));
+    zoom.ty = Math.min(maxY, Math.max(-maxY, zoom.ty));
+  }
+
+  function setZoom(next, animate) {
+    next = Math.min(ZOOM_MAX, Math.max(1, next));
+    zoom.scale = Math.round(next * 100) / 100;
+    if (zoom.scale <= 1.001) { zoom.scale = 1; zoom.tx = 0; zoom.ty = 0; }
+    clampZoomPan();
+    paintZoom(animate !== false);
+  }
+
+  function stepZoom(dir) {
+    var cur = zoom.scale;
+    var next = cur;
+    if (dir > 0) {
+      for (var i = 0; i < ZOOM_STEPS.length; i++) if (ZOOM_STEPS[i] > cur + 0.001) { next = ZOOM_STEPS[i]; break; }
+    } else {
+      for (var j = ZOOM_STEPS.length - 1; j >= 0; j--) if (ZOOM_STEPS[j] < cur - 0.001) { next = ZOOM_STEPS[j]; break; }
+    }
+    setZoom(next, true);
+  }
+
+  function resetZoom(animate) {
+    zoom.scale = 1;
+    zoom.tx = 0;
+    zoom.ty = 0;
+    zoom.dragging = false;
+    zoom.moved = false;
+    zoom.pointerId = null;
+    paintZoom(animate === true);
+  }
+
+  function toggleZoom() {
+    if (zoom.scale > 1.001) resetZoom(true);
+    else setZoom(ZOOM_DBL, true);
+  }
+
   function openLightbox(index) {
     if (index < 0 || index >= state.posts.length) return;
     stopMusic();
@@ -1156,6 +1242,9 @@
     $('lbPrev').hidden = index <= 0;
     $('lbNext').hidden = index >= state.posts.length - 1;
 
+    // 사진을 바꿀 때마다 배율 100% · 가운데로 초기화
+    resetZoom(false);
+
     var video = parseYouTube(p.youtube_url);
     $('lbMusic').hidden = !video;
     if (video) {
@@ -1169,6 +1258,7 @@
     editBtn.hidden = !(isMine(p) && canEdit());
 
     openOverlay('lightbox');
+    fitImage();
   }
 
   function moveLightbox(delta) {
@@ -1654,7 +1744,7 @@
     if (id === 'uploadSheet' && state.uploading) return;
     $(id).hidden = true;
     if (!document.querySelector('.overlay:not([hidden])')) document.body.classList.remove('modal-open');
-    if (id === 'lightbox') { state.lightboxIndex = -1; $('lbImg').src = ''; stopMusic(); }
+    if (id === 'lightbox') { state.lightboxIndex = -1; $('lbImg').src = ''; resetZoom(false); stopMusic(); }
     if (id === 'printSheet') $('previewHost').innerHTML = '';
     if (id === 'adminSheet') { $('adminPass').value = ''; $('adminError').hidden = true; }
     if (id === 'editSheet') {
@@ -2093,6 +2183,74 @@
       if (p) openEdit(p);
     });
 
+    // 라이트박스: 확대 버튼·휠·더블클릭·끌어서 이동
+    var stage = $('lbStage');
+    $('lbZoomIn').addEventListener('click', function () { stepZoom(1); });
+    $('lbZoomOut').addEventListener('click', function () { stepZoom(-1); });
+    $('lbZoomValue').addEventListener('click', function () { resetZoom(true); });
+
+    stage.addEventListener('wheel', function (e) {
+      if ($('lightbox').hidden) return;
+      e.preventDefault();
+      stepZoom((e.deltaY || 0) < 0 ? 1 : -1);
+    }, { passive: false });
+
+    stage.addEventListener('dblclick', function (e) {
+      e.preventDefault();
+      if (e.target.closest('.lb-nav')) return;
+      toggleZoom();
+    });
+
+    stage.addEventListener('pointerdown', function (e) {
+      if (zoom.scale <= 1.001) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      zoom.dragging = true;
+      zoom.moved = false;
+      zoom.pointerId = e.pointerId;
+      zoom.startX = e.clientX;
+      zoom.startY = e.clientY;
+      zoom.startTx = zoom.tx;
+      zoom.startTy = zoom.ty;
+      try { stage.setPointerCapture(e.pointerId); } catch (err) {}
+      paintZoom(false);
+      e.preventDefault();
+    });
+
+    stage.addEventListener('pointermove', function (e) {
+      if (!zoom.dragging || e.pointerId !== zoom.pointerId) return;
+      var dx = e.clientX - zoom.startX;
+      var dy = e.clientY - zoom.startY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) zoom.moved = true;
+      zoom.tx = zoom.startTx + dx;
+      zoom.ty = zoom.startTy + dy;
+      clampZoomPan();
+      paintZoom(false);
+      e.preventDefault();
+    });
+
+    function endPan(e) {
+      if (!zoom.dragging) return;
+      zoom.dragging = false;
+      if (e && e.pointerId != null) {
+        try { stage.releasePointerCapture(e.pointerId); } catch (err) {}
+      }
+      paintZoom(false);
+    }
+    stage.addEventListener('pointerup', endPan);
+    stage.addEventListener('pointercancel', endPan);
+    stage.addEventListener('lostpointercapture', function () {
+      if (!zoom.dragging) return;
+      zoom.dragging = false;
+      paintZoom(false);
+    });
+    $('lbImg').addEventListener('dragstart', function (e) { e.preventDefault(); });
+    $('lbImg').addEventListener('load', function () {
+      if ($('lightbox').hidden) return;
+      fitImage();
+      clampZoomPan();
+      paintZoom(false);
+    });
+
     // 키보드
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
@@ -2104,6 +2262,9 @@
       if (!$('lightbox').hidden) {
         if (e.key === 'ArrowLeft') moveLightbox(-1);
         if (e.key === 'ArrowRight') moveLightbox(1);
+        if (e.key === '+' || e.key === '=') { e.preventDefault(); stepZoom(1); }
+        if (e.key === '-' || e.key === '_') { e.preventDefault(); stepZoom(-1); }
+        if (e.key === '0') { e.preventDefault(); resetZoom(true); }
       }
     });
 
@@ -2111,6 +2272,7 @@
     var rt = null;
     window.addEventListener('resize', function () {
       applyColumns();
+      if (!$('lightbox').hidden) { fitImage(); clampZoomPan(); paintZoom(false); }
       if ($('printSheet').hidden) return;
       if (rt) clearTimeout(rt);
       rt = setTimeout(renderPreview, 150);
@@ -2219,6 +2381,7 @@
     openLightbox: openLightbox,
     openEdit: openEdit,
     toggleSelectAll: toggleSelectAll,
+    zoomInfo: function () { return { scale: zoom.scale, tx: zoom.tx, ty: zoom.ty, dragging: zoom.dragging }; },
     boards: function () { return state.boards; }
   };
 
