@@ -95,7 +95,7 @@
   <footer class="foot">
     <span>사진을 누르면 크게 볼 수 있어요.</span>
     <span class="dot">·</span>
-    <span>관리자 모드에서 고른 사진만 A4로 인쇄됩니다.</span>
+    <span>관리자 모드에서 고른 사진은 내려받거나 A4로 인쇄할 수 있어요.</span>
   </footer>
 </div>
 
@@ -109,6 +109,7 @@
   <div class="selbar-count"><strong id="selCount">0</strong>장 선택</div>
   <div class="selbar-actions">
     <button id="btnSelClear" class="sel-btn" type="button">선택 해제</button>
+    <button id="btnSelDownload" class="sel-btn" type="button">다운로드</button>
     <button id="btnSelDelete" class="sel-btn danger" type="button">선택 삭제</button>
     <button id="btnSelPrint" class="sel-btn primary" type="button">인쇄</button>
   </div>
@@ -260,7 +261,7 @@
       <button class="close-btn" type="button" data-close="adminSheet" aria-label="닫기">✕</button>
     </div>
     <form id="adminForm" class="sheet-body">
-      <p class="sheet-lead">비밀번호를 넣으면 사진을 골라 <strong>인쇄</strong>하거나 <strong>삭제</strong>하고, 보드를 만들거나 지울 수 있어요.</p>
+      <p class="sheet-lead">비밀번호를 넣으면 사진을 골라 <strong>내려받거나</strong> <strong>인쇄</strong>·<strong>삭제</strong>하고, 보드를 만들거나 지울 수 있어요.</p>
       <label class="field">
         <span class="field-label">관리자 비밀번호</span>
         <input id="adminPass" type="password" inputmode="text" autocomplete="current-password" placeholder="비밀번호" />

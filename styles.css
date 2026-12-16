@@ -257,11 +257,13 @@ body.admin .card .card-tools { display: flex; }
 }
 .selbar-count { font-size: 14px; color: #E8E6DF; white-space: nowrap; }
 .selbar-count strong { font-size: 16px; color: #fff; font-weight: 800; }
-.selbar-actions { display: flex; align-items: center; gap: 6px; }
+.selbar-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
 .sel-btn {
   padding: 9px 15px; font-size: 13.5px; font-weight: 700; border-radius: 999px;
   background: rgba(255, 255, 255, .12); color: #F4F2EC;
+  flex: 0 0 auto; white-space: nowrap;
 }
+.sel-btn:disabled { opacity: .62; cursor: default; }
 .sel-btn:hover { background: rgba(255, 255, 255, .22); }
 .sel-btn.danger:hover { background: var(--danger); color: #fff; }
 .sel-btn.primary { background: #F4F2EC; color: #2B2B24; }
@@ -703,9 +705,9 @@ body.admin .card .card-tools { display: flex; }
     transform: none; max-width: none;
     padding: 8px 8px 8px 14px; gap: 8px;
   }
-  .selbar-count { font-size: 13px; }
+  .selbar-count { font-size: 12.5px; }
   .selbar-count strong { font-size: 15px; }
-  .sel-btn { padding: 9px 12px; font-size: 13px; }
+  .sel-btn { padding: 9px 10px; font-size: 12.5px; }
   #btnSelClear { display: none; }
 
   .lb-nav { width: 38px; height: 56px; font-size: 26px; }

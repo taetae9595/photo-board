@@ -202,6 +202,7 @@
     picked: [],             // 올릴 사진들
     lightboxIndex: -1,
     uploading: false,
+    downloading: false,
     polling: null
   };
 
@@ -818,6 +819,246 @@
 
   function selectedPosts() {
     return state.posts.filter(function (p) { return state.selected.has(p.id); });
+  }
+
+  /* ---------------------------------------------------------------- 다운로드 */
+  /* 관리자가 고른 사진을 파일로 내려받는다.
+     · 1장: 그 사진을 ‘작성자_날짜.확장자’ 로 바로 저장
+     · 2장 이상: 브라우저 안에서 무압축(ZIP) 묶음을 직접 만들어 ‘보드이름_날짜.zip’ 하나로 저장
+       (여러 파일을 한 번에 내려받으면 브라우저가 ‘여러 파일 다운로드’ 를 막는 경우가 있어
+        한 파일로 묶는다. 외부 라이브러리는 쓰지 않는다.) */
+  var MIME_EXT = {
+    'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/pjpeg': 'jpg', 'image/png': 'png',
+    'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp',
+    'image/heic': 'heic', 'image/heif': 'heif', 'image/avif': 'avif', 'image/tiff': 'tiff'
+  };
+
+  /* 파일 이름에 쓸 수 없는 글자(/ \ : * ? " < > | 와 제어문자)를 지우고, 앞뒤 점·공백을 턴다. */
+  function safeName(text, max) {
+    var s = String(text == null ? '' : text)
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+/, '')
+      .replace(/[. ]+$/, '');
+    if (max && s.length > max) s = s.slice(0, max).replace(/[. ]+$/, '').trim();
+    return s;
+  }
+
+  function padNum(n, width) {
+    var s = String(n);
+    while (s.length < width) s = '0' + s;
+    return s;
+  }
+
+  /* 사진 날짜(없으면 오늘)를 YYYYMMDD 로. */
+  function stampCompact(iso) {
+    if (iso) {
+      var d = new Date(iso);
+      if (!isNaN(d.getTime())) return d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate());
+    }
+    return ymdToday().replace(/-/g, '');
+  }
+
+  function dataUrlParts(dataUrl) {
+    var m = /^data:([^;,]*)((?:;[^,]*)*),([\s\S]*)$/.exec(String(dataUrl == null ? '' : dataUrl));
+    if (!m) return null;
+    return { mime: (m[1] || '').toLowerCase(), params: m[2] || '', data: m[3] };
+  }
+
+  function mimeOf(dataUrl) {
+    var p = dataUrlParts(dataUrl);
+    return (p && p.mime) || 'image/jpeg';
+  }
+
+  function extOf(dataUrl) {
+    var mime = mimeOf(dataUrl);
+    if (MIME_EXT[mime]) return MIME_EXT[mime];
+    if (/^image\//.test(mime)) {
+      var guess = mime.slice(6).replace(/[^a-z0-9]/g, '');
+      if (guess) return guess === 'jpeg' ? 'jpg' : guess;
+    }
+    return 'jpg';
+  }
+
+  /* data:image/... → 실제 파일 바이트 */
+  function bytesOf(dataUrl) {
+    var p = dataUrlParts(dataUrl);
+    if (!p) return null;
+    if (/;base64/i.test(p.params)) {
+      var bin;
+      try { bin = atob(p.data.replace(/\s+/g, '')); } catch (e) { return null; }
+      var out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    try { return new TextEncoder().encode(decodeURIComponent(p.data)); } catch (e2) { return null; }
+  }
+
+  var CRC_TABLE = null;
+  function crc32(buf) {
+    if (!CRC_TABLE) {
+      CRC_TABLE = new Uint32Array(256);
+      for (var n = 0; n < 256; n++) {
+        var c = n;
+        for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        CRC_TABLE[n] = c >>> 0;
+      }
+    }
+    var crc = 0xFFFFFFFF;
+    for (var j = 0; j < buf.length; j++) crc = CRC_TABLE[(crc ^ buf[j]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function dosStamp(date) {
+    var d = (date instanceof Date && !isNaN(date.getTime())) ? date : new Date();
+    var year = Math.max(1980, d.getFullYear());
+    return {
+      time: ((d.getHours() & 31) << 11) | ((d.getMinutes() & 63) << 5) | ((d.getSeconds() >> 1) & 31),
+      date: (((year - 1980) & 127) << 9) | (((d.getMonth() + 1) & 15) << 5) | (d.getDate() & 31)
+    };
+  }
+
+  /* 무압축(STORE) ZIP 만들기. 파일 이름은 UTF-8 이라고 표시(일반 비트 11 = 0x0800)한다. */
+  function makeZip(files) {
+    var enc = new TextEncoder();
+    var chunks = [];
+    var central = [];
+    var offset = 0;
+
+    files.forEach(function (f) {
+      var name = enc.encode(f.name);
+      var data = f.bytes;
+      var crc = crc32(data);
+      var t = dosStamp(f.date);
+
+      var local = new Uint8Array(30 + name.length);
+      var lv = new DataView(local.buffer);
+      lv.setUint32(0, 0x04034b50, true);   // local file header
+      lv.setUint16(4, 20, true);           // version needed
+      lv.setUint16(6, 0x0800, true);       // UTF-8 파일 이름
+      lv.setUint16(8, 0, true);            // 0 = STORE(무압축)
+      lv.setUint16(10, t.time, true);
+      lv.setUint16(12, t.date, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, data.length, true); // 압축 크기
+      lv.setUint32(22, data.length, true); // 원래 크기
+      lv.setUint16(26, name.length, true);
+      lv.setUint16(28, 0, true);           // extra 없음
+      local.set(name, 30);
+
+      var cdh = new Uint8Array(46 + name.length);
+      var cv = new DataView(cdh.buffer);
+      cv.setUint32(0, 0x02014b50, true);   // central directory header
+      cv.setUint16(4, 20, true);           // version made by
+      cv.setUint16(6, 20, true);           // version needed
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, t.time, true);
+      cv.setUint16(14, t.date, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, data.length, true);
+      cv.setUint32(24, data.length, true);
+      cv.setUint16(28, name.length, true);
+      cv.setUint16(30, 0, true);           // extra
+      cv.setUint16(32, 0, true);           // comment
+      cv.setUint16(34, 0, true);           // disk 번호
+      cv.setUint16(36, 0, true);           // 내부 속성
+      cv.setUint32(38, 0, true);           // 외부 속성
+      cv.setUint32(42, offset, true);      // 이 파일의 local header 위치
+      cdh.set(name, 46);
+
+      chunks.push(local, data);
+      central.push(cdh);
+      offset += local.length + data.length;
+    });
+
+    var centralSize = central.reduce(function (n, c) { return n + c.length; }, 0);
+    var eocd = new Uint8Array(22);
+    var ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);     // end of central directory
+    ev.setUint16(8, files.length, true);
+    ev.setUint16(10, files.length, true);
+    ev.setUint32(12, centralSize, true);
+    ev.setUint32(16, offset, true);
+
+    return new Blob(chunks.concat(central, [eocd]), { type: 'application/zip' });
+  }
+
+  function saveBlob(blob, filename) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      if (a.parentNode) a.parentNode.removeChild(a);
+      try { URL.revokeObjectURL(url); } catch (e) {}
+    }, 4000);
+  }
+
+  function downloadSelected() {
+    var posts = selectedPosts();
+    if (!posts.length) { toast('내려받을 사진을 먼저 골라 주세요.'); return; }
+    if (state.downloading) return;
+
+    var btn = $('btnSelDownload');
+    state.downloading = true;
+    if (btn) { btn.disabled = true; btn.textContent = '준비 중…'; }
+
+    function finish(msg) {
+      state.downloading = false;
+      if (btn) { btn.disabled = false; btn.textContent = '다운로드'; }
+      if (msg) toast(msg);
+    }
+    function fail() { finish('사진 파일을 만들지 못했습니다. 잠시 뒤 다시 시도해 주세요.'); }
+
+    /* ‘준비 중…’ 이 먼저 화면에 보이도록 한 박자 쉰 뒤에 만든다. */
+    setTimeout(function () {
+      try {
+        if (posts.length === 1) {
+          var one = posts[0];
+          var bytes = bytesOf(one.image_data);
+          if (!bytes || !bytes.length) { fail(); return; }
+          var who = safeName(one.author, 24) || '익명';
+          var fname = who + '_' + stampCompact(one.created_at) + '.' + extOf(one.image_data);
+          saveBlob(new Blob([bytes], { type: mimeOf(one.image_data) }), fname);
+          finish('1장을 내려받았습니다.');
+          return;
+        }
+
+        var width = Math.max(2, String(posts.length).length);
+        var used = {};
+        var files = [];
+        var skipped = 0;
+        posts.forEach(function (p, i) {
+          var bytes = bytesOf(p.image_data);
+          if (!bytes || !bytes.length) { skipped++; return; }
+          var ext = extOf(p.image_data);
+          var base = padNum(i + 1, width) + '_' + (safeName(p.author, 24) || '익명');
+          var memo = safeName(p.memo, 24);
+          if (memo) base += '_' + memo;
+          var entry = base + '.' + ext;
+          var n = 2;
+          while (used[entry.toLowerCase()]) { entry = base + '_' + n + '.' + ext; n++; }
+          used[entry.toLowerCase()] = true;
+          files.push({ name: entry, bytes: bytes, date: new Date(p.created_at) });
+        });
+        if (!files.length) { fail(); return; }
+
+        var zipName = (safeName(boardTitle(state.boardId), 40) || '사진 보드') + '_' + stampCompact() + '.zip';
+        saveBlob(makeZip(files), zipName);
+        finish(files.length + '장을 내려받았습니다.' +
+          (skipped ? ' ' + skipped + '장은 사진을 읽지 못해 빠졌습니다.' : ''));
+      } catch (err) {
+        logWarn(err);
+        fail();
+      }
+    }, 30);
   }
 
   /* -------------------------------------------------------------------- 삭제 */
@@ -2148,6 +2389,7 @@
 
     // 선택 바
     $('btnSelClear').addEventListener('click', clearSelection);
+    $('btnSelDownload').addEventListener('click', downloadSelected);
     $('btnSelDelete').addEventListener('click', deleteSelected);
     $('btnSelPrint').addEventListener('click', openPrint);
 
