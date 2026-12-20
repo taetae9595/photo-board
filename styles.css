@@ -871,6 +871,44 @@ body.admin .card .card-tools { display: flex; }
 }
 .yt-dock iframe, .yt-dock > div { width: 320px; height: 180px; border: 0; display: block; }
 
+/* ---------------------------------------------------------------- 전체 재생 */
+.play-bar {
+  display: flex; align-items: center; gap: 10px;
+  margin: 0 0 12px; padding: 8px 10px 8px 8px;
+  border-radius: 14px;
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: var(--shadow-s);
+}
+.play-all-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 9px 16px; border-radius: 999px;
+  background: var(--accent); color: #fff;
+  font-size: 13.5px; font-weight: 800; letter-spacing: -.01em;
+  white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(47, 83, 71, .25);
+  transition: background .16s, transform .1s;
+}
+.play-all-btn:hover { background: var(--accent-deep); }
+.play-all-btn:active { transform: scale(.98); }
+.play-all-btn[aria-pressed="true"] { background: var(--accent-deep); }
+.play-bar-hint {
+  min-width: 0; font-size: 12.5px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.lb-top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.lb-top-right .lb-close { margin-left: 0; }
+.lb-auto-btn {
+  padding: 7px 14px; border-radius: 999px;
+  background: rgba(255, 255, 255, .14); color: #fff;
+  font-size: 12.5px; font-weight: 700; white-space: nowrap;
+  transition: background .16s, color .16s;
+}
+.lb-auto-btn:hover { background: rgba(255, 255, 255, .26); }
+.lb-auto-btn.on { background: #F1E4C3; color: #2B2B24; }
+.lb-auto-btn.on:hover { background: #fff; }
+.lb-auto-status { font-size: 12px; font-weight: 700; color: #F1D9A8; white-space: nowrap; }
+
 /* ---------------------------------------------------------------- 좁은 화면 보정 */
 @media (max-width: 720px) {
   .boardbar { width: calc(100% - 20px); margin-top: 8px; gap: 6px; }
@@ -894,4 +932,10 @@ body.admin .card .card-tools { display: flex; }
   .lb-nav.prev { left: 2px; } .lb-nav.next { right: 2px; }
   .lb-info { font-size: 12px; padding: 4px 10px calc(6px + env(safe-area-inset-bottom)); gap: 4px 10px; }
   .lb-info #lbMemo { max-width: 24ch; }
+  .play-bar { padding: 7px 8px; gap: 8px; margin-bottom: 10px; }
+  .play-all-btn { padding: 9px 15px; font-size: 12.8px; }
+  .play-bar-hint { display: none; }
+  .lb-top-right { gap: 6px; }
+  .lb-auto-btn { padding: 7px 12px; font-size: 12px; }
+  .lb-auto-status { font-size: 11px; white-space: normal; text-align: center; }
 }

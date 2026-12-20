@@ -66,6 +66,12 @@
   </div>
 
   <main class="board">
+    <!-- 전체 재생: 사진과 음악을 차례로 자동으로 넘기며 재생 -->
+    <div id="playBar" class="play-bar" hidden>
+      <button id="btnPlayAll" class="play-all-btn" type="button" aria-pressed="false" title="사진과 음악을 차례로 자동 재생">▶ 전체 재생</button>
+      <span class="play-bar-hint">사진마다 연결된 음악을 재생하고, 음악이 끝나면 다음 사진으로 넘어가요</span>
+    </div>
+
     <!-- 관리자용: 모두 선택 -->
     <div id="adminBar" class="admin-bar" hidden>
       <span id="adminBarText" class="admin-bar-text">사진을 눌러 고르거나 모두 선택하세요</span>
@@ -339,7 +345,10 @@
       <button id="lbZoomIn" class="lb-zbtn" type="button" aria-label="확대" title="확대 (＋)">＋</button>
     </div>
     <span class="lb-zoom-hint" aria-hidden="true">휠·더블클릭 확대 · 끌어서 이동</span>
-    <button class="lb-close" type="button" data-close="lightbox" aria-label="닫기">✕</button>
+    <div class="lb-top-right">
+      <button id="lbPlayAll" class="lb-auto-btn" type="button" aria-pressed="false" title="사진과 음악을 차례로 자동 재생">▶ 전체 재생</button>
+      <button class="lb-close" type="button" data-close="lightbox" aria-label="닫기">✕</button>
+    </div>
   </div>
 
   <button class="lb-nav prev" type="button" id="lbPrev" aria-label="이전 사진">‹</button>
@@ -359,6 +368,7 @@
         <button id="lbPlay" class="lb-play" type="button">▶ 음악 재생</button>
         <span id="lbMusicStatus" class="lb-music-status"></span>
       </div>
+      <span id="lbAutoStatus" class="lb-auto-status" hidden aria-live="polite"></span>
       <button id="lbEdit" class="lb-chip" type="button" hidden>✎ 내 글 수정</button>
     </figcaption>
   </figure>

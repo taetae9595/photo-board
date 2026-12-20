@@ -25,6 +25,8 @@
     JPEG_QUALITY: 0.82,
     MAX_FILE_MB: 25,
     POLL_MS: 25000,
+    AUTO_SLIDE_MS: 5000,          // 전체 재생: 음악이 없는 사진을 보여 주는 시간
+    AUTO_ERROR_MS: 3000,          // 전체 재생: 유튜브 재생 오류 뒤 다음 사진으로 넘어가기까지
     MAX_TITLE: 30
   };
 
@@ -203,6 +205,7 @@
     lightboxIndex: -1,
     uploading: false,
     downloading: false,
+    autoPlay: false,        // 전체 재생 모드 켜짐 여부 (auto.active 와 같은 값)
     polling: null,
     serverCount: null,      // 마지막으로 화면에 반영한 서버 전체 글 수 (모르면 null)
     serverTopId: null,      // 마지막으로 화면에 반영한 최상단 글 id
@@ -498,7 +501,7 @@
   function switchBoard(id) {
     if (!id || id === state.boardId) return Promise.resolve();
     if (!boardById(id)) return Promise.resolve();
-    stopMusic();
+    stopAutoPlay(false);
     clearSelection();
     state.boardId = id;
     state.posts = [];
@@ -649,6 +652,8 @@
     grid.innerHTML = state.posts.map(cardHTML).join('');
     applyColumns();
     $('emptyState').hidden = state.posts.length > 0 || !state.loaded;
+    var playBar = $('playBar');
+    if (playBar) playBar.hidden = !(state.loaded && state.posts.length > 0);
     $('btnMore').hidden = state.mode === 'demo' ? true : state.posts.length < CONFIG.PAGE_SIZE || state.posts.length % CONFIG.PAGE_SIZE !== 0;
     grid.querySelectorAll('img[data-loading="1"]').forEach(function (img) {
       function done() { img.removeAttribute('data-loading'); scheduleMasonry(); }
@@ -1530,6 +1535,8 @@
 
     openOverlay('lightbox');
     fitImage();
+    if (auto.active) autoBeginCurrent();
+    else updateAutoUI();
   }
 
   function moveLightbox(delta) {
@@ -1541,10 +1548,11 @@
   /* ------------------------------------------------------- 유튜브 소리만 재생 */
   var yt = {
     ready: false, loading: false, queue: [], player: null,
-    videoId: '', ui: 'idle', hintTimer: null, watchdog: null
+    videoId: '', ui: 'idle', hintTimer: null, watchdog: null, gen: 0
   };
 
   function ytResetDock() {
+    yt.gen++;                          // 예전 플레이어에서 늦게 오는 이벤트는 무시한다
     if (yt.player) { try { yt.player.destroy(); } catch (e) {} yt.player = null; }
     var dock = $('ytDock');
     if (dock) dock.innerHTML = '<div id="ytPlayer"></div>';
@@ -1632,7 +1640,7 @@
 
   function startMusic(post) {
     var v = parseYouTube(post.youtube_url);
-    if (!v) { setMusicUI('error', '유튜브 주소를 읽을 수 없어요.'); return; }
+    if (!v) { musicError('유튜브 주소를 읽을 수 없어요.'); return; }
     stopMusic();
     yt.videoId = v.id;
     setMusicUI('loading', '유튜브를 불러오는 중…');
@@ -1640,14 +1648,26 @@
       if (yt.videoId !== v.id) return;
       buildYTPlayer(v.id);
     }, function () {
-      setMusicUI('error', '유튜브를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.');
+      if (yt.videoId !== v.id) return;
+      musicError('유튜브를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.');
     });
+  }
+
+  // 전체 재생 중에는 오류 안내를 짧게 보여 주고 약 3초 뒤 다음 사진으로 넘어간다.
+  function musicError(msg) {
+    if (auto.active) {
+      setMusicUI('error', msg + ' · ' + Math.round(CONFIG.AUTO_ERROR_MS / 1000) + '초 뒤 다음 사진으로 넘어가요');
+      autoSchedule(CONFIG.AUTO_ERROR_MS, auto.token);
+    } else {
+      setMusicUI('error', msg);
+    }
   }
 
   function buildYTPlayer(videoId) {
     ytResetDock();
+    var gen = yt.gen;
     var host = $('ytPlayer');
-    if (!host || !window.YT || !window.YT.Player) { setMusicUI('error', '유튜브를 불러오지 못했어요.'); return; }
+    if (!host || !window.YT || !window.YT.Player) { musicError('유튜브를 불러오지 못했어요.'); return; }
     try {
       yt.player = new window.YT.Player(host, {
         width: 320, height: 180, videoId: videoId,
@@ -1657,21 +1677,27 @@
         },
         events: {
           onReady: function (e) {
+            if (gen !== yt.gen) return;
             try { e.target.setVolume(85); } catch (err) {}
             try { e.target.playVideo(); } catch (err) {}
           },
-          onStateChange: function (e) { onYTState(e.data); },
-          onError: function (e) { onYTError(e.data); }
+          onStateChange: function (e) { if (gen !== yt.gen) return; onYTState(e.data); },
+          onError: function (e) { if (gen !== yt.gen) return; onYTError(e.data); }
         }
       });
     } catch (e) {
-      setMusicUI('error', '유튜브를 불러오지 못했어요.');
+      musicError('유튜브를 불러오지 못했어요.');
       return;
     }
     clearTimeout(yt.watchdog);
     yt.watchdog = setTimeout(function () {
-      if (yt.ui === 'loading') setMusicUI('paused', '재생 버튼을 한 번 더 눌러 주세요');
-    }, 6000);
+      if (yt.ui !== 'loading' || gen !== yt.gen) return;
+      if (auto.active) {
+        musicError('음악을 시작하지 못했어요.');
+      } else {
+        setMusicUI('paused', '재생 버튼을 한 번 더 눌러 주세요');
+      }
+    }, auto.active ? 10000 : 6000);
   }
 
   function onYTState(code) {
@@ -1679,16 +1705,20 @@
       clearTimeout(yt.hintTimer);
       clearTimeout(yt.watchdog);
       setMusicUI('playing', '음악이 나오는 중');
+      if (auto.active) autoClearTimer();      // 재생이 시작됐으면 오류 대기 타이머는 푼다
     } else if (code === 2) {
       setMusicUI('paused', '음악을 잠시 멈췄어요');
     } else if (code === 0) {
       setMusicUI('ended', '음악이 끝났어요');
+      if (auto.active) autoAdvance();          // 곡이 끝나야 다음 사진으로 넘어간다
     } else if (code === 3) {
       if (yt.ui !== 'playing') setMusicUI('loading', '음악을 준비하는 중…');
     } else if (code === 5 || code === -1) {
       clearTimeout(yt.hintTimer);
       yt.hintTimer = setTimeout(function () {
-        if (yt.ui !== 'playing') setMusicUI('paused', '재생 버튼을 한 번 더 눌러 주세요');
+        if (yt.ui === 'playing') return;
+        if (auto.active) musicError('음악이 자동으로 재생되지 않았어요.');
+        else setMusicUI('paused', '재생 버튼을 한 번 더 눌러 주세요');
       }, 3200);
     }
   }
@@ -1701,7 +1731,7 @@
     else if (code === 2 || code === 5) msg = '유튜브에서 이 영상을 재생하지 못했어요.';
     else if (code === 153 || code === 152) msg = '유튜브가 재생을 잠시 막았어요. 다시 시도해 주세요.';
     else msg = '유튜브에서 재생하지 못했어요. (' + code + ')';
-    setMusicUI('error', msg);
+    musicError(msg);
   }
 
   function toggleMusic() {
@@ -1721,6 +1751,116 @@
       return;
     }
     startMusic(post);
+  }
+
+  /* ------------------------------------------------------------ 전체 재생 */
+  /* 사진과 음악을 차례로 자동 재생한다.
+     · 음악이 있는 사진: 곡이 끝날 때(ENDED = 0)까지 그 사진을 띄워 두고 다음 사진으로 넘어간다.
+       유튜브 오류면 짧은 안내 뒤 약 3초 만에 다음 사진으로 넘어간다.
+     · 음악이 없는 사진: 5초 동안 보여 주고 다음 사진으로 넘어간다.
+     · 마지막 사진이 끝나면 모드를 종료하고 “전체 재생을 마쳤어요” 를 알린다.
+     · 라이트박스 닫기·보드 전환·중지 버튼·직접 이동 때마다 타이머와 음악을 정리하고
+       (직접 이동은 새 사진 기준으로) 이어 간다. */
+  var auto = { active: false, timer: null, token: 0 };
+
+  function autoClearTimer() {
+    if (auto.timer) { clearTimeout(auto.timer); auto.timer = null; }
+  }
+
+  function autoSchedule(ms, token) {
+    autoClearTimer();
+    auto.timer = setTimeout(function () {
+      auto.timer = null;
+      if (!auto.active || token !== auto.token) return;
+      autoAdvance();
+    }, ms);
+  }
+
+  function autoStatusText() {
+    if (!auto.active) return '';
+    var total = state.posts.length;
+    var idx = state.lightboxIndex + 1;
+    if (idx < 1) return '';
+    var p = currentLightboxPost();
+    var v = parseYouTube(p && p.youtube_url);
+    var sec = Math.round(CONFIG.AUTO_SLIDE_MS / 1000);
+    var last = idx >= total;
+    var how;
+    if (v) how = last ? '마지막 사진 · 음악이 끝나면 종료' : '음악이 끝나면 다음 사진';
+    else how = last ? '마지막 사진 · ' + sec + '초 뒤 종료' : sec + '초 뒤 다음 사진';
+    return '전체 재생 ' + idx + ' / ' + total + ' · ' + how;
+  }
+
+  function updateAutoUI() {
+    state.autoPlay = auto.active;
+    var btn = $('lbPlayAll');
+    if (btn) {
+      btn.textContent = auto.active ? '⏹ 전체 재생 중지' : '▶ 전체 재생';
+      btn.setAttribute('aria-pressed', auto.active ? 'true' : 'false');
+      btn.classList.toggle('on', auto.active);
+    }
+    var status = $('lbAutoStatus');
+    if (status) {
+      var text = autoStatusText();
+      status.textContent = text;
+      status.hidden = !text;
+    }
+    var top = $('btnPlayAll');
+    if (top) top.setAttribute('aria-pressed', auto.active ? 'true' : 'false');
+  }
+
+  // 지금 라이트박스에 떠 있는 사진 기준으로 음악을 시작하거나(음악 있음) 5초 타이머를 건다(음악 없음).
+  function autoBeginCurrent() {
+    autoClearTimer();
+    auto.token++;
+    var token = auto.token;
+    var post = currentLightboxPost();
+    if (!auto.active || !post) { updateAutoUI(); return; }
+    updateAutoUI();
+    var v = parseYouTube(post.youtube_url);
+    if (v) startMusic(post);                   // 끝(ENDED)은 onYTState 에서 받는다
+    else autoSchedule(CONFIG.AUTO_SLIDE_MS, token);
+  }
+
+  function autoAdvance() {
+    if (!auto.active) return;
+    var next = state.lightboxIndex + 1;
+    if (next >= state.posts.length) { autoFinish(); return; }
+    openLightbox(next);                        // auto.active 이므로 autoBeginCurrent 가 이어서 돈다
+  }
+
+  function autoFinish() {
+    autoClearTimer();
+    auto.token++;
+    auto.active = false;
+    stopMusic();
+    updateAutoUI();
+    toast('전체 재생을 마쳤어요');
+  }
+
+  function stopAutoPlay(showToast) {
+    var was = auto.active;
+    autoClearTimer();
+    auto.token++;
+    auto.active = false;
+    stopMusic();
+    updateAutoUI();
+    if (was && showToast) toast('전체 재생을 멈췄어요.');
+  }
+
+  // 보드의 ‘▶ 전체 재생’ 은 첫 번째 사진(인덱스 0)부터, 라이트박스 안의 버튼은 지금 사진부터 시작한다.
+  function startAutoPlay(fromIndex) {
+    if (!state.posts.length) { toast('재생할 사진이 없어요.'); return; }
+    var idx = (typeof fromIndex === 'number' && fromIndex >= 0 && fromIndex < state.posts.length) ? fromIndex : 0;
+    auto.active = true;
+    autoClearTimer();
+    auto.token++;
+    openLightbox(idx);
+  }
+
+  function toggleAutoPlay() {
+    if (auto.active) { stopAutoPlay(true); return; }
+    startAutoPlay(state.lightboxIndex >= 0 ? state.lightboxIndex : 0);
   }
 
   /* -------------------------------------------------------------------- 내 글 수정 */
@@ -1743,6 +1883,7 @@
     $('editPhotoInput').value = '';
     renderEditPhoto();
     $('editError').hidden = true;
+    if (auto.active) stopAutoPlay(false);        // 수정하는 동안 다음 사진으로 넘어가지 않게
     openOverlay('editSheet');
     setTimeout(function () { $('editAuthor').focus(); $('editAuthor').select(); }, 120);
   }
@@ -2015,7 +2156,18 @@
     if (id === 'uploadSheet' && state.uploading) return;
     $(id).hidden = true;
     if (!document.querySelector('.overlay:not([hidden])')) document.body.classList.remove('modal-open');
-    if (id === 'lightbox') { state.lightboxIndex = -1; $('lbImg').src = ''; resetZoom(false); stopMusic(); }
+    if (id === 'lightbox') {
+      autoClearTimer();
+      auto.token++;
+      auto.active = false;
+      state.lightboxIndex = -1;
+      $('lbImg').src = '';
+      resetZoom(false);
+      stopMusic();
+      updateAutoUI();
+      // 크게 보기 동안에는 새 글 확인을 멈춰 두었으니, 닫은 뒤 한 번만 확인한다.
+      if (state.loaded) setTimeout(function () { if ($('lightbox').hidden) pollOnce(); }, 0);
+    }
     if (id === 'printSheet') $('previewHost').innerHTML = '';
     if (id === 'adminSheet') { $('adminPass').value = ''; $('adminError').hidden = true; }
     if (id === 'editSheet') {
@@ -2307,6 +2459,7 @@
     });
     $('btnMore').addEventListener('click', loadMore);
     $('btnSeed').addEventListener('click', seedDemoPhotos);
+    $('btnPlayAll').addEventListener('click', function () { startAutoPlay(0); });
 
     // 관리자: 모두 선택 / 모두 해제
     $('btnSelectAll').addEventListener('click', toggleSelectAll);
@@ -2450,6 +2603,7 @@
     $('lbPrev').addEventListener('click', function () { moveLightbox(-1); });
     $('lbNext').addEventListener('click', function () { moveLightbox(1); });
     $('lbPlay').addEventListener('click', toggleMusic);
+    $('lbPlayAll').addEventListener('click', toggleAutoPlay);
     $('lbEdit').addEventListener('click', function () {
       var p = currentLightboxPost();
       if (p) openEdit(p);
@@ -2549,13 +2703,13 @@
       if (rt) clearTimeout(rt);
       rt = setTimeout(renderPreview, 150);
     });
-    // 새 사진 자동 확인
+    // 새 사진 자동 확인 (크게 보기·시트가 열려 있는 동안에는 하지 않는다)
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'visible' && state.loaded) pollOnce();
+      if (document.visibilityState === 'visible' && state.loaded && $('lightbox').hidden) pollOnce();
     });
     state.polling = setInterval(function () {
       if (document.visibilityState !== 'visible') return;
-      if (document.querySelector('.overlay:not([hidden])')) return;
+      if (document.querySelector('.overlay:not([hidden]), .lightbox:not([hidden])')) return;
       pollOnce();
     }, CONFIG.POLL_MS);
   }
@@ -2566,6 +2720,8 @@
   // (12장씩 불러오므로 13장 이상 보드에서 장수와 전체 개수가 늘 달라 깜빡이던 문제)
   function pollOnce() {
     if (state.mode === 'demo') return;
+    if (auto.active) return;                          // 전체 재생 중에는 목록을 건드리지 않는다
+    if (!$('lightbox').hidden) return;                // 크게 보기 중에도 목록을 다시 그리지 않는다
     if (state.pollBusy) return;
     state.pollBusy = true;
     var q = CONFIG.TABLE + '?select=id' +
@@ -2667,6 +2823,9 @@
     openEdit: openEdit,
     toggleSelectAll: toggleSelectAll,
     pollOnce: pollOnce,
+    startAutoPlay: startAutoPlay,
+    stopAutoPlay: stopAutoPlay,
+    autoInfo: function () { return { active: auto.active, timer: !!auto.timer, token: auto.token }; },
     zoomInfo: function () { return { scale: zoom.scale, tx: zoom.tx, ty: zoom.ty, dragging: zoom.dragging }; },
     boards: function () { return state.boards; }
   };
